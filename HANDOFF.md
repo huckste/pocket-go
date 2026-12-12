@@ -10,7 +10,10 @@ commit `5e75fd0`. Wi-Fi was disabled and the default route used `enp5s0`.
 The production V12 Wi-Fi command matched the verified BLE copies of three clips.
 The device snapshot used the saved address and read battery, idle state, and all
 six recordings. Wi-Fi is off again and Ethernet still owns the default route.
-TUI and app wiring are next; see PLAN.md §5 for the transfer checks.
+`pocket app` and the Pocket Go desktop launcher are installed. The real app
+passed Wi-Fi download, WhisperX, Ollama summary and search, offline reopen,
+recording controls, BLE download, and confirmed deletion of a disposable clip.
+All six original recordings remain. The comment trim is complete.
 
 ## 2026-12-12 14:30 — Claude Code → ChatGPT (OpenCode)
 
@@ -35,15 +38,10 @@ ten OpenCode workers started before that were interrupted with
 
 ### Open work, in order
 
-1. **TUI** (`internal/tui`, Bubble Tea v2 + Lip Gloss v2) and **app wiring**
-   (`cmd/pocket/app.go`). Original briefs in `lead_tasks.md`; the library, localai and
-   search APIs they assume now exist as committed (library `New/AudioPath/Entries/
-   ReadTranscript/ReadSummary/SaveSummary/Transcribe`, localai `New/Summarize/Embed`,
-   search `New/Search`).
-2. **Comment trim** across `internal/pocket`, `bluez`, `hostwifi`: far more comments than
-   the user wants (AGENTS.md code rules).
-3. Still open in PLAN.md §4: repeated transfers on one AP and Wi-Fi Upload on
-   the home network.
+There is no remaining work for the current app workflow. Hardware questions
+in PLAN.md §4 remain open: intermittent BlueZ service resolution, repeated
+transfers on one AP, offline downloads over an existing Wi-Fi network, and
+USB storage enumeration.
 
 ### Notes
 

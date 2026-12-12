@@ -4,8 +4,8 @@ Plan created 2026-12-12 from a piece-by-piece read of `/home/huckstes/Projects/p
 (Python reference implementation, MIT). Target: **Go on Linux (BlueZ D-Bus)**.
 A C# port may follow later; the WiFi half is plain TCP + `nmcli`/`netsh` in any language.
 
-**Current scope:** see [HANDOFF.md](HANDOFF.md) for verified commands and the
-remaining work on V12 Wi-Fi transfers and the local recorder app.
+**Current scope:** see [HANDOFF.md](HANDOFF.md) for verified commands and open
+hardware questions.
 
 **Product goal:** a minimal, reliable local Go client with both BLE and Wi-Fi recording
 transfer. Use Pocket Libre as a protocol reference and a comparison point. Use
@@ -560,7 +560,7 @@ MCU&BAT&71 (2 BAT replies in 5s)
 - Go's `internal/transfer.ReadV12` reproduced the BLE bytes from the captured
   TCP stream, even when reads were split one byte at a time. Independent checks
   rejected a corrupt checksum, a truncated frame, an incorrect announced size,
-   and a short output write.
+  and a short output write.
 - A second transfer on the same AP yielded no TCP bytes despite `U` and `OFF`
   replies. Two older-reader successes used separate AP sessions after a retry.
   Start production V12 work with one transfer per AP; retest on more recordings
@@ -647,6 +647,29 @@ MCU&BAT&71 (2 BAT replies in 5s)
 - `ConfiguredAddress` and `Inspect` read the actual saved recorder in one
   authenticated session: battery 100%, idle, all six recordings, original
   fixture present.
+
+### 2026-12-12 — Local Pocket app (M4)
+
+- `pocket app [MAC]` opens the local library immediately and reads the saved
+  recorder automatically. Use `d` for BLE, `w` for V12 Wi-Fi, `Enter` for a
+  transcript, `s` for a summary, and `/` for semantic search. Wi-Fi transfers
+  use NetworkManager and require an enabled Wi-Fi interface.
+- The app stores recordings in `$XDG_DATA_HOME/pocket-go` (default
+  `~/.local/share/pocket-go`). `POCKET_LIBRARY_DIR`, `POCKET_WHISPERX`, and
+  `POCKET_WIFI_IFACE` override the directory, executable, and interface
+  respectively. Ollama stays on loopback with the installed Qwen and nomic models.
+- In a real terminal, the saved address listed all six clips. The original
+  fixture downloaded via Wi-Fi and matched its verified BLE copy. WhisperX
+  wrote a speaker-labeled transcript; Ollama wrote a local summary. Semantic
+  search ranked that clip first among three transcripts and opened its source.
+  Relaunching without device configuration still showed the local library and
+  opened the cached transcript.
+- The real TUI started, paused, resumed, and stopped a disposable recording.
+  BLE downloaded the new clip before confirmed deletion. The app retained its
+  local copy, and a complete CLI re-list matched the original six clip IDs.
+- Installed `~/.local/bin/pocket` and validated the `Pocket Go` launcher at
+  `~/.local/share/applications/pocket-go.desktop`. The launcher opens Ghostty
+  with `pocket app`.
 
 ## 6. Source map (Python → Go)
 
