@@ -12,6 +12,7 @@
 package hostwifi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,20 +29,29 @@ const (
 
 	ifaceManager = "org.freedesktop.NetworkManager"
 	ifaceDevice  = "org.freedesktop.NetworkManager.Device"
+	// ifaceDeviceWireless is implemented by Wi-Fi devices: RequestScan runs a
+	// directed scan and GetAllAccessPoints lists the discovered access points.
+	ifaceDeviceWireless = "org.freedesktop.NetworkManager.Device.Wireless"
 	// ifaceActiveConnection is implemented by NetworkManager's
 	// active-connection objects; name and members cross-checked against the
 	// upstream introspection XML (lead, 2026-12-12).
 	ifaceActiveConnection = "org.freedesktop.NetworkManager.Connection.Active"
+	// ifaceAccessPoint is implemented by NetworkManager's access-point objects;
+	// the Ssid property (ay) identifies the network an AP serves.
+	ifaceAccessPoint = "org.freedesktop.NetworkManager.AccessPoint"
 
 	methodGetDeviceByIpIface        = ifaceManager + ".GetDeviceByIpIface"
 	methodAddAndActivateConnection2 = ifaceManager + ".AddAndActivateConnection2"
 	methodActivateConnection        = ifaceManager + ".ActivateConnection"
 	methodDeactivateConnection      = ifaceManager + ".DeactivateConnection"
+	methodRequestScan               = ifaceDeviceWireless + ".RequestScan"
+	methodGetAllAccessPoints        = ifaceDeviceWireless + ".GetAllAccessPoints"
 	methodPropertiesGet             = "org.freedesktop.DBus.Properties.Get"
 
 	propDeviceActiveConnection = "ActiveConnection" // on ifaceDevice: o
 	propActiveState            = "State"            // on ifaceActiveConnection: u
 	propActiveConnection       = "Connection"       // on ifaceActiveConnection: o, saved-profile path
+	propAccessPointSsid        = "Ssid"             // on ifaceAccessPoint: ay
 )
 
 const (
@@ -56,12 +66,20 @@ const (
 	pollInterval = 250 * time.Millisecond
 	// cleanupStepTimeout bounds each independent cleanup step in teardown.
 	cleanupStepTimeout = 10 * time.Second
+	// rescanInterval bounds how often the directed scan is re-issued while
+	// waitForAccessPoint waits for the hidden AP to appear.
+	rescanInterval = 3 * time.Second
 )
 
 // errActivation is returned when AddAndActivateConnection2 fails. The D-Bus
 // error details are deliberately not wrapped into it: they may echo connection
 // settings. Nothing secret-bearing is printed anywhere in this package.
 var errActivation = errors.New("hostwifi: NetworkManager activation failed")
+
+// errNoAccessPoint is returned when the hidden access point never appears in
+// NetworkManager's scan results within the join budget. It is distinct from
+// errActivation: the AP was never found, so no activation was attempted.
+var errNoAccessPoint = errors.New("hostwifi: access point not found")
 
 // hotspotSubnet is the device access point's fixed subnet (192.168.200.0/24
 // on WiFi V12). The join wait and LocalIPv4 both key off it.
@@ -107,6 +125,13 @@ type Connection struct {
 // Join connects iface to the hidden WPA-PSK network ssid and returns the
 // session once the host holds an IPv4 address in the device hotspot subnet.
 //
+// Before activating, Join runs a directed scan for ssid and waits until
+// NetworkManager lists the hidden access point, so activation targets that
+// specific AP object path instead of "/". With "/", NM's first attempt races
+// its own scan for the hidden SSID and often fails (measured on hardware,
+// 2026-12-12). If no matching access point appears before the join budget
+// expires, Join returns errNoAccessPoint.
+//
 // Join performs exactly one activation: the wait loop observes NetworkManager
 // and the kernel interface table but never re-issues a connect, because a
 // second activation while one is in progress makes NM drop and rejoin, and the
@@ -143,7 +168,15 @@ func Join(ctx context.Context, iface, ssid, password string) (*Connection, error
 	}
 	c.prev = prev
 
-	active, err := c.activate(ctx, device, ssid, password)
+	ap, err := c.waitForAccessPoint(ctx, device, ssid)
+	if err != nil {
+		// No activation was attempted, so closing the bus connection is the
+		// entire cleanup.
+		_ = bus.Close()
+		return nil, err
+	}
+
+	active, err := c.activate(ctx, device, ap, ssid, password)
 	if err != nil {
 		// Closing the bus connection deactivates the volatile profile via
 		// bind-activation=dbus-client if NM did create one.
@@ -231,8 +264,9 @@ func (c *Connection) capturePrevious(ctx context.Context, device dbus.ObjectPath
 }
 
 // activate issues the single AddAndActivateConnection2 call for the volatile
-// hotspot profile and returns its active-connection path.
-func (c *Connection) activate(ctx context.Context, device dbus.ObjectPath, ssid, password string) (dbus.ObjectPath, error) {
+// hotspot profile and returns its active-connection path. specific is the object
+// path of the access point to connect to, found by waitForAccessPoint.
+func (c *Connection) activate(ctx context.Context, device dbus.ObjectPath, specific dbus.ObjectPath, ssid, password string) (dbus.ObjectPath, error) {
 	// Hidden WPA-PSK profile: autoconnect off so nothing rejoins after Close;
 	// ipv4.never-default keeps the AP from stealing the default route;
 	// ignore-auto-dns keeps the host resolver on the previous network;
@@ -270,12 +304,78 @@ func (c *Connection) activate(ctx context.Context, device dbus.ObjectPath, ssid,
 	obj := c.conn.Object(nmDest, nmMgrPath)
 	var settingsPath, active dbus.ObjectPath
 	var result map[string]dbus.Variant
-	// specific_object "/" lets NM pick an AP for the hidden network.
-	if err := obj.CallWithContext(ctx, methodAddAndActivateConnection2, 0, settings, device, dbus.ObjectPath("/"), options).
+	// specific_object is the AP object path the directed scan found, so NM
+	// associates with the hidden AP directly instead of racing its own scan.
+	if err := obj.CallWithContext(ctx, methodAddAndActivateConnection2, 0, settings, device, specific, options).
 		Store(&settingsPath, &active, &result); err != nil {
 		return "", err
 	}
 	return active, nil
+}
+
+// waitForAccessPoint runs a directed scan for ssid on device and waits until an
+// AccessPoint object whose Ssid property equals ssid appears in
+// Device.Wireless.GetAllAccessPoints, returning its object path. RequestScan is
+// re-issued at most every rescanInterval while waiting. Call and property-read
+// errors are absorbed: the wait is bounded by ctx and reports errNoAccessPoint
+// when the hidden AP never shows up.
+func (c *Connection) waitForAccessPoint(ctx context.Context, device dbus.ObjectPath, ssid string) (dbus.ObjectPath, error) {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	var lastScan time.Time // zero value: the first iteration scans immediately
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", errNoAccessPoint
+		}
+		if path, ok := c.lookupAccessPoint(ctx, device, ssid); ok {
+			return path, nil
+		}
+		if time.Since(lastScan) >= rescanInterval {
+			c.requestScan(ctx, device, ssid)
+			lastScan = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return "", errNoAccessPoint
+		case <-ticker.C:
+			// poll again
+		}
+	}
+}
+
+// requestScan asks NetworkManager for a directed scan of ssid. Errors are
+// ignored: org.freedesktop.NetworkManager.Device.NotAllowed is the expected
+// error while a scan is already running, and any other error only costs this
+// attempt — waitForAccessPoint re-issues the scan and its wait is bounded by
+// the join context.
+func (c *Connection) requestScan(ctx context.Context, device dbus.ObjectPath, ssid string) {
+	// RequestScan takes a{sv} options; the "ssids" key holds an aay of the
+	// SSIDs to scan for, which is what makes the scan directed.
+	options := map[string]dbus.Variant{
+		"ssids": dbus.MakeVariant([][]byte{[]byte(ssid)}),
+	}
+	_ = c.conn.Object(nmDest, device).CallWithContext(ctx, methodRequestScan, 0, options).Store()
+}
+
+// lookupAccessPoint polls Device.Wireless.GetAllAccessPoints and returns the
+// object path of the access point whose Ssid property (ay) equals ssid. Call
+// and property-read errors are absorbed: the wait is bounded by the caller.
+func (c *Connection) lookupAccessPoint(ctx context.Context, device dbus.ObjectPath, ssid string) (dbus.ObjectPath, bool) {
+	var paths []dbus.ObjectPath
+	if err := c.conn.Object(nmDest, device).CallWithContext(ctx, methodGetAllAccessPoints, 0).Store(&paths); err != nil {
+		return "", false
+	}
+	for _, path := range paths {
+		v, err := c.prop(ctx, path, ifaceAccessPoint, propAccessPointSsid)
+		if err != nil {
+			continue // the AP vanished or its Ssid is unreadable; keep looking
+		}
+		if b, ok := v.Value().([]byte); ok && bytes.Equal(b, []byte(ssid)) {
+			return path, true
+		}
+	}
+	return "", false
 }
 
 // waitHotspotAddress blocks until iface holds an IPv4 address in the device
