@@ -147,9 +147,28 @@ func (l *Library) read(id ID, ext string) (string, error) {
 	if err := validID(id); err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(filepath.Join(l.root, id.Date, id.Name+ext))
+	dir := filepath.Join(l.root, id.Date)
+	info, err := os.Lstat(dir)
 	if err != nil {
-		return "", fmt.Errorf("library: read %s: %w", filepath.Join(l.root, id.Date, id.Name+ext), err)
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("library: invalid recording directory: %s", dir)
+	}
+	path := filepath.Join(dir, id.Name+ext)
+	info, err = os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("library: not a regular file: %s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("library: invalid UTF-8: %s", path)
 	}
 	return string(data), nil
 }
@@ -162,7 +181,7 @@ func (l *Library) SaveSummary(id ID, text string) error {
 		return err
 	}
 	dir := filepath.Join(l.root, id.Date)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("library: create %s: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, "*.summary.md.tmp")
@@ -195,8 +214,7 @@ func (l *Library) SaveSummary(id ID, text string) error {
 // Transcribe returns the transcript for id. A non-empty transcript already on
 // disk is returned as-is, without running anything. Otherwise it runs the
 // configured WhisperX executable directly (no shell) on the audio, moves the
-// generated <name>.txt into place atomically, and returns its text. WhisperX
-// output never appears in errors beyond the last 400 bytes of its stderr.
+// generated <name>.txt into place atomically, and returns its text.
 func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 	if err := validID(id); err != nil {
 		return "", err
@@ -204,13 +222,15 @@ func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 	dir := filepath.Join(l.root, id.Date)
 	transcript := filepath.Join(dir, id.Name+".txt")
 
-	if data, err := os.ReadFile(transcript); err == nil && len(data) > 0 && utf8.Valid(data) {
-		return string(data), nil // already transcribed; never shell out
+	if text, err := l.ReadTranscript(id); err == nil && strings.TrimSpace(text) != "" {
+		return text, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	if l.whisperX == "" {
 		return "", errors.New("library: no whisperx executable configured")
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("library: create %s: %w", dir, err)
 	}
 	tmp, err := os.MkdirTemp(dir, "whisperx-*")
@@ -219,7 +239,6 @@ func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 	}
 	defer func() { _ = os.RemoveAll(tmp) }() // every path, success or failure
 
-	var stderr tailBuf // bounded: only the last 400 bytes can reach an error
 	cmd := exec.CommandContext(ctx, l.whisperX,
 		filepath.Join(dir, id.Name+".mp3"),
 		"--model", "large-v3",
@@ -231,23 +250,28 @@ func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 		"--output_dir", tmp,
 		"--verbose", "False",
 	)
-	cmd.Stderr = &stderr
-	// stdout is discarded: WhisperX writes results to --output_dir.
 	if err := cmd.Run(); err != nil {
-		if tail := stderr.string(); tail != "" {
-			return "", fmt.Errorf("library: whisperx: %v: %s", err, tail)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("library: whisperx: %v", err)
+		return "", fmt.Errorf("library: whisperx: %w", err)
 	}
 
-	data, err := os.ReadFile(filepath.Join(tmp, id.Name+".txt"))
+	generated := filepath.Join(tmp, id.Name+".txt")
+	data, err := os.ReadFile(generated)
 	if err != nil {
 		return "", fmt.Errorf("library: whisperx produced no transcript: %v", err)
 	}
-	if len(data) == 0 || !utf8.Valid(data) {
+	if !utf8.Valid(data) || strings.TrimSpace(string(data)) == "" {
 		return "", errors.New("library: whisperx transcript is empty or not valid UTF-8")
 	}
-	if err := os.Rename(filepath.Join(tmp, id.Name+".txt"), transcript); err != nil {
+	if err := os.Chmod(generated, 0o600); err != nil {
+		return "", fmt.Errorf("library: secure transcript: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(generated, transcript); err != nil {
 		return "", fmt.Errorf("library: commit transcript: %w", err)
 	}
 	return string(data), nil
@@ -268,22 +292,3 @@ func validID(id ID) error {
 	}
 	return nil
 }
-
-// stderrTailBytes is the only amount of WhisperX output that may appear in
-// an error.
-const stderrTailBytes = 400
-
-// tailBuf keeps only the last stderrTailBytes bytes written to it, so a
-// chatty or hostile process cannot put unbounded output into an error.
-type tailBuf struct{ b []byte }
-
-func (t *tailBuf) Write(p []byte) (int, error) {
-	t.b = append(t.b, p...)
-	if len(t.b) > stderrTailBytes {
-		copy(t.b, t.b[len(t.b)-stderrTailBytes:]) // copy handles the overlap
-		t.b = t.b[:stderrTailBytes]
-	}
-	return len(p), nil
-}
-
-func (t *tailBuf) string() string { return string(t.b) }

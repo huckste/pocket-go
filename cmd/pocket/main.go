@@ -1,37 +1,6 @@
 //go:build linux
 
 // Command pocket is a Go client for the Pocket AI voice recorder.
-//
-//	list <MAC> — connect over BlueZ, authenticate with the session key from
-//	pocket-libre's config, and print every recording date with its complete
-//	file listing. A listing is complete only when its protocol end count
-//	matches the distinct rows received; an incomplete answer is an error,
-//	never a silently empty or short list.
-//
-//	download <MAC> <date> <recording> <output> — fetch one recording over
-//	BLE and publish it atomically at output. The file commits only after the
-//	device's explicit MCU&OFF end marker and an exact retained-byte count;
-//	an existing output is never replaced, and a failed or cancelled download
-//	leaves no partial file under the final name.
-//
-//	wifi-download <MAC> <date> <recording> <output> [iface] — fetch one
-//	recording over the device's Wi-Fi access point (WiFi firmware V12; iface
-//	defaults to wlan0). The host joins the hidden AP only after the device
-//	reports it up, the device streams V12-framed MP3 over TCP, and the file
-//	commits under the same atomic rules as download.
-//
-//	delete <MAC> <date> <recording> — remove one recording, proven by a
-//	complete re-listing; success prints "deleted <date>/<recording>".
-//
-//	record <MAC> start|pause|resume|stop — control one recording; prints the
-//	verified resulting state (idle/recording/paused) and, for start, the
-//	new clip's name.
-//
-//	state <MAC> — print the recorder's current state
-//	(idle/recording/paused).
-//
-// Protocol findings and design notes: PLAN.md. The transport is internal/bluez;
-// the framing and completeness rules are internal/pocket.
 package main
 
 import (
@@ -40,13 +9,14 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"syscall"
 
 	"github.com/huckstes/pocket-go/internal/pocket"
 	"github.com/huckstes/pocket-go/internal/transfer"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	if err := run(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "pocket:", err)
@@ -56,6 +26,8 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	switch {
+	case len(args) > 0 && args[0] == "app":
+		return runApp(ctx, args[1:])
 	case len(args) == 2 && args[0] == "list":
 		listings, err := pocket.List(ctx, args[1])
 		if err != nil {
@@ -106,13 +78,16 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(pocket.StateName(state))
 		return nil
 	}
-	return errors.New("usage: pocket list <recorder-mac>  |  pocket download <recorder-mac> <date> <recording> <output>  |  pocket wifi-download <recorder-mac> <date> <recording> <output> [iface]  |  pocket delete <recorder-mac> <date> <recording>  |  pocket record <recorder-mac> start|pause|resume|stop  |  pocket state <recorder-mac>  (example: pocket download F4:4C:26:09:7B:03 2026-12-12 20261212084335 clip.mp3)")
+	return errors.New(`usage:
+  pocket app [recorder-mac]
+  pocket list <mac>
+  pocket download <mac> <date> <recording> <output>
+  pocket wifi-download <mac> <date> <recording> <output> [iface]
+  pocket state <mac>
+  pocket record <mac> start|pause|resume|stop
+  pocket delete <mac> <date> <recording>`)
 }
 
-// printListings mirrors the Python reference's list output: one line per
-// recording (date/name, duration, approximate size) and total counts. The
-// duration field is the trailing seconds value from MCU&F rows; ~size derives
-// from it at 4000 bytes/s (32 kbps CBR).
 func printListings(listings []pocket.DateFiles) {
 	total := 0
 	for _, l := range listings {
@@ -131,9 +106,6 @@ func printListings(listings []pocket.DateFiles) {
 	fmt.Printf("%d recording(s) total\n", total)
 }
 
-// printDownloadCounts reports the byte accounting of one verified download:
-// raw = removed + retained (internal/transfer.Counts). Removed counts the
-// device's repeated block/file tails dropped by the assembler's dedup rule.
 func printDownloadCounts(output string, c transfer.Counts) {
 	fmt.Printf("downloaded %s: raw %d, removed %d, retained %d bytes\n", output, c.Raw, c.Removed, c.Retained)
 }
