@@ -1,0 +1,5 @@
+bin/
+*.test
+coverage.out
+.pocket/
+config.toml
