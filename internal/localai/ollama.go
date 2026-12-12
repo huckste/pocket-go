@@ -159,10 +159,6 @@ type embedResponse struct {
 	Embeddings [][]float64 `json:"embeddings"`
 }
 
-// post sends payload as JSON to baseURL+path and decodes the JSON reply into
-// out. A non-2xx status becomes an error carrying the status and Ollama's
-// "error" field — never the request body — and every read is bounded by
-// maxResponseBytes. The request honours ctx, including cancellation.
 func (c *Client) post(ctx context.Context, path string, payload, out any) error {
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -178,30 +174,18 @@ func (c *Client) post(ctx context.Context, path string, payload, out any) error 
 		return fmt.Errorf("localai: %w", err) // includes ctx cancellation
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ollama's error body can include the input.
+		return fmt.Errorf("localai: Ollama returned HTTP %d", resp.StatusCode)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return fmt.Errorf("localai: read response: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("localai: %s: %s", resp.Status, ollamaErrorMessage(data))
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("localai: decode response: %w", err)
 	}
 	return nil
-}
-
-// ollamaErrorMessage extracts Ollama's "error" field from an error body. It
-// is the only response content surfaced on failure, so transcript text can
-// never leak through a status error.
-func ollamaErrorMessage(data []byte) string {
-	var body struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(data, &body); err == nil && body.Error != "" {
-		return body.Error
-	}
-	return "(no error details)"
 }
 
 // validateVectors checks the embed reply: one non-empty vector per input, all
