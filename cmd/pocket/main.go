@@ -14,6 +14,12 @@
 //	an existing output is never replaced, and a failed or cancelled download
 //	leaves no partial file under the final name.
 //
+//	wifi-download <MAC> <date> <recording> <output> [iface] — fetch one
+//	recording over the device's Wi-Fi access point (WiFi firmware V12; iface
+//	defaults to wlan0). The host joins the hidden AP only after the device
+//	reports it up, the device streams V12-framed MP3 over TCP, and the file
+//	commits under the same atomic rules as download.
+//
 //	delete <MAC> <date> <recording> — remove one recording, proven by a
 //	complete re-listing; success prints "deleted <date>/<recording>".
 //
@@ -64,6 +70,17 @@ func run(ctx context.Context, args []string) error {
 		}
 		printDownloadCounts(args[4], counts)
 		return nil
+	case (len(args) == 5 || len(args) == 6) && args[0] == "wifi-download":
+		iface := "wlan0"
+		if len(args) == 6 {
+			iface = args[5]
+		}
+		n, err := pocket.DownloadWiFi(ctx, args[1], args[2], args[3], args[4], iface)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("downloaded %s: %d bytes via Wi-Fi\n", args[4], n)
+		return nil
 	case len(args) == 4 && args[0] == "delete":
 		if err := pocket.Delete(ctx, args[1], args[2], args[3]); err != nil {
 			return err
@@ -89,7 +106,7 @@ func run(ctx context.Context, args []string) error {
 		fmt.Println(pocket.StateName(state))
 		return nil
 	}
-	return errors.New("usage: pocket list <recorder-mac>  |  pocket download <recorder-mac> <date> <recording> <output>  |  pocket delete <recorder-mac> <date> <recording>  |  pocket record <recorder-mac> start|pause|resume|stop  |  pocket state <recorder-mac>  (example: pocket download F4:4C:26:09:7B:03 2026-12-12 20261212084335 clip.mp3)")
+	return errors.New("usage: pocket list <recorder-mac>  |  pocket download <recorder-mac> <date> <recording> <output>  |  pocket wifi-download <recorder-mac> <date> <recording> <output> [iface]  |  pocket delete <recorder-mac> <date> <recording>  |  pocket record <recorder-mac> start|pause|resume|stop  |  pocket state <recorder-mac>  (example: pocket download F4:4C:26:09:7B:03 2026-12-12 20261212084335 clip.mp3)")
 }
 
 // printListings mirrors the Python reference's list output: one line per

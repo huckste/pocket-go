@@ -560,7 +560,7 @@ MCU&BAT&71 (2 BAT replies in 5s)
 - Go's `internal/transfer.ReadV12` reproduced the BLE bytes from the captured
   TCP stream, even when reads were split one byte at a time. Independent checks
   rejected a corrupt checksum, a truncated frame, an incorrect announced size,
-  and a short output write. The live Go Wi-Fi command remains to be integrated.
+   and a short output write.
 - A second transfer on the same AP yielded no TCP bytes despite `U` and `OFF`
   replies. Two older-reader successes used separate AP sessions after a retry.
   Start production V12 work with one transfer per AP; retest on more recordings
@@ -625,6 +625,28 @@ MCU&BAT&71 (2 BAT replies in 5s)
   LE Enhanced Connection Complete success, then a disconnect with reason
   `0x3e` (Connection Failed to be Established). This failure occurred below
   GATT before the application sent any protocol command.
+
+### 2026-12-12 — Production V12 Wi-Fi command and device snapshot
+
+- `pocket wifi-download` waits for `WIFIS&0&2` before joining and `&0&1`
+  before dialing. NetworkManager associated on its first attempt in about
+  0.11–0.12 s on the first three production AP sessions.
+- The first file attempt returned `MCU&OFF` before the switch: reusing the
+  usual 500 ms duplicate-reply tail let the BLE stream finish before
+  `APP&U&WIFI`. Switching on the first size announcement fixed it. The
+  command still checks the switch acknowledgment, exact V12 payload, and
+  BLE `OFF`, including `OFF` coalesced with the acknowledgment.
+- Three clips matched BLE byte-for-byte: original fixture (75,066 bytes),
+  35-second clip (141,738 bytes), and a 2-second clip (9,256 bytes).
+  NetworkManager removed each volatile profile, the Ethernet default route
+  stayed in place, and the test restored the disabled Wi-Fi radio.
+- A private D-Bus and TCP check covered output refusal, non-idle and
+  unsupported recorders, readiness before join, AP retry and cancellation,
+  completion coalesced with the switch reply, missing `OFF`, bad checksum,
+  and cancellation while reading TCP. No failed transfer published a file.
+- `ConfiguredAddress` and `Inspect` read the actual saved recorder in one
+  authenticated session: battery 100%, idle, all six recordings, original
+  fixture present.
 
 ## 6. Source map (Python → Go)
 

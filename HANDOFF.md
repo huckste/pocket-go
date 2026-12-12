@@ -7,7 +7,10 @@ Read `AGENTS.md` (rules) and `PLAN.md` (protocol facts and findings) with this f
 ChatGPT is the lead and sole recorder operator. Independently reran
 `go build ./...`, `go vet ./...`, and `go test ./...`; all passed at handback
 commit `5e75fd0`. Wi-Fi was disabled and the default route used `enp5s0`.
-Resuming in the order below, starting with the V12 readiness gate and transfer.
+The production V12 Wi-Fi command matched the verified BLE copies of three clips.
+The device snapshot used the saved address and read battery, idle state, and all
+six recordings. Wi-Fi is off again and Ethernet still owns the default route.
+TUI and app wiring are next; see PLAN.md §5 for the transfer checks.
 
 ## 2026-12-12 14:30 — Claude Code → ChatGPT (OpenCode)
 
@@ -32,23 +35,15 @@ ten OpenCode workers started before that were interrupted with
 
 ### Open work, in order
 
-1. **Go Wi-Fi command** (`internal/pocket/wifi.go`, `pocket wifi-download`). Brief ready
-   at `~/.local/share/pocket-go-lab/briefs/wifi-orch.txt`; it includes the readiness gate
-   (wait for `WIFIS&0&2` before `hostwifi.Join`), which is the other half of the join-race
-   fix. Not started: two attempts ended with the worker writing nothing (see Notes).
-   Hardware-test it against the fixture: the decoded file must match
-   `~/.local/share/pocket-go-lab/pocket-ble.M6q8Xh95/test-clip.mp3`.
-2. **Device snapshot** `pocket.Inspect` (one connection: BAT, STE, listing). Original
-   brief: "Add single-connection device snapshot" in `lead_tasks.md`.
-3. **TUI** (`internal/tui`, Bubble Tea v2 + Lip Gloss v2) and **app wiring**
+1. **TUI** (`internal/tui`, Bubble Tea v2 + Lip Gloss v2) and **app wiring**
    (`cmd/pocket/app.go`). Original briefs in `lead_tasks.md`; the library, localai and
    search APIs they assume now exist as committed (library `New/AudioPath/Entries/
    ReadTranscript/ReadSummary/SaveSummary/Transcribe`, localai `New/Summarize/Embed`,
    search `New/Search`).
-4. **Comment trim** across `internal/pocket`, `bluez`, `hostwifi`: far more comments than
+2. **Comment trim** across `internal/pocket`, `bluez`, `hostwifi`: far more comments than
    the user wants (AGENTS.md code rules).
-5. Still open in PLAN.md §4: duplicate command replies (cause: BlueZ delivers both ATT
-   notification types), repeated transfers on one AP, Wi-Fi Upload on the home network.
+3. Still open in PLAN.md §4: repeated transfers on one AP and Wi-Fi Upload on
+   the home network.
 
 ### Notes
 

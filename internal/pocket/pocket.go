@@ -40,27 +40,40 @@ const (
 	exchangePause = 1500 * time.Millisecond
 )
 
-// LoadSessionKey reads the session key from pocket-libre's config at runtime.
-// The key is used in memory only: never printed, logged, or written out, and
-// TOML parse errors are deliberately not surfaced (parser output can quote
-// file contents, which would leak the key).
-func LoadSessionKey() (string, error) {
+// deviceConfig is the subset of pocket-libre's config.toml this client reads.
+type deviceConfig struct {
+	Device struct {
+		SessionKey string `toml:"session_key"`
+		Address    any    `toml:"address"`
+	} `toml:"device"`
+}
+
+// readDeviceConfig reads and decodes pocket-libre's config file, returning it
+// with the path it read. TOML parse errors are deliberately not surfaced
+// (parser output can quote file contents, which would leak the session key).
+func readDeviceConfig() (deviceConfig, string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("locate home directory: %w", err)
+		return deviceConfig{}, "", fmt.Errorf("locate home directory: %w", err)
 	}
 	path := filepath.Join(home, ".pocket-libre", "config.toml")
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w (run pocket-libre pair first)", path, err)
+		return deviceConfig{}, "", fmt.Errorf("read %s: %w (run pocket-libre pair first)", path, err)
 	}
-	var cfg struct {
-		Device struct {
-			SessionKey string `toml:"session_key"`
-		} `toml:"device"`
-	}
+	var cfg deviceConfig
 	if _, err := toml.Decode(string(data), &cfg); err != nil {
-		return "", fmt.Errorf("parse %s: invalid TOML (parser output withheld to protect the session key)", path)
+		return deviceConfig{}, "", fmt.Errorf("parse %s: invalid TOML (parser output withheld to protect the session key)", path)
+	}
+	return cfg, path, nil
+}
+
+// LoadSessionKey reads the session key from pocket-libre's config at runtime.
+// The key is used in memory only: never printed, logged, or written out.
+func LoadSessionKey() (string, error) {
+	cfg, path, err := readDeviceConfig()
+	if err != nil {
+		return "", err
 	}
 	key := strings.TrimSpace(cfg.Device.SessionKey)
 	if key == "" {
@@ -179,19 +192,27 @@ func isBATFrame(f string) bool {
 	return f == RspPrefix+"BAT" || strings.HasPrefix(f, RspPrefix+"BAT&")
 }
 
+// oneBattery parses one well-formed MCU&BAT&<n> frame, reporting the battery
+// percentage (0–100).
+func oneBattery(f string) (int, bool) {
+	v, ok := strings.CutPrefix(f, RspPrefix+"BAT&")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 || n > 100 {
+		return 0, false
+	}
+	return n, true
+}
+
 // validatedBattery returns the battery percentage from the first well-formed
 // MCU&BAT&<n> reply (0–100), or false if none is.
 func validatedBattery(frames []string) (int, bool) {
-	prefix := RspPrefix + "BAT&"
 	for _, f := range frames {
-		if !strings.HasPrefix(f, prefix) {
-			continue
+		if n, ok := oneBattery(f); ok {
+			return n, true
 		}
-		n, err := strconv.Atoi(strings.TrimSpace(f[len(prefix):]))
-		if err != nil || n < 0 || n > 100 {
-			continue
-		}
-		return n, true
 	}
 	return 0, false
 }
@@ -239,6 +260,14 @@ func List(ctx context.Context, mac string) ([]DateFiles, error) {
 	if err := authenticate(ctx, s, key); err != nil {
 		return nil, err
 	}
+	return listDevice(ctx, s)
+}
+
+// listDevice performs the complete-listing exchange on an already-authenticated
+// session: every announced date, each with its complete file listing. The
+// completeness rules live in the parsers (listing.go); a short or conflicting
+// answer is an error, never a partial result.
+func listDevice(ctx context.Context, s *bluez.Session) ([]DateFiles, error) {
 	dates, err := exchangeDirs(ctx, s)
 	if err != nil {
 		return nil, err
