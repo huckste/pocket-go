@@ -1,20 +1,5 @@
 package pocket
 
-// Recording control slice (PLAN.md §1.3): start/pause/resume/stop one
-// recording on the device. Protocol contract verified on fw 1.8.9:
-//
-//	start → APP&STA  → MCU&STA&<opaque name>, STE 0→1, live audio begins
-//	pause → APP&PAU  → MCU&PAU,               STE 1→2, audio stops
-//	resume→ APP&RESU → MCU&RESU,               STE 2→1, audio resumes
-//	stop  → APP&STO  → MCU&STO,                 STE →0, the clip is saved
-//
-// Each action command is written exactly once — never resent, even when its
-// acknowledgement is late — and the outcome is decided by the device's own
-// MCU&STE state read back after the action: an unverified outcome is a clear
-// error, never a silent success. Every state read is scoped to the frames it
-// needs (MCU&STE / MCU&USB / the action's own ack); unrelated frames are
-// ignored, and the session key is never part of any error or return value.
-
 import (
 	"context"
 	"errors"
@@ -26,7 +11,6 @@ import (
 	"github.com/huckstes/pocket-go/internal/bluez"
 )
 
-// Normalised control actions.
 const (
 	recStart  = "start"
 	recPause  = "pause"
@@ -34,16 +18,12 @@ const (
 	recStop   = "stop"
 )
 
-// Response frame prefixes owned by this slice.
 const (
 	recSTEPrefix = RspPrefix + "STE&"
 	recUSBPrefix = RspPrefix + "USB&"
 	recSTAPrefix = RspPrefix + "STA&"
 )
 
-// recPlan is one action's protocol contract: the command to write, the states
-// the action is legal from, the state the device must show afterwards, and
-// whether USB mass storage mode must be off first (start only).
 type recPlan struct {
 	name      string // normalised action word
 	cmd       string // APP command body written exactly once
@@ -66,7 +46,6 @@ func recPlanFor(action string) (recPlan, error) {
 	return recPlan{}, fmt.Errorf("unknown recording action %q: want start, pause, resume, or stop", action)
 }
 
-// allows reports whether the action is legal from the given pre-action state.
 func (p recPlan) allows(state int) bool {
 	for _, s := range p.legalFrom {
 		if s == state {
@@ -76,17 +55,7 @@ func (p recPlan) allows(state int) bool {
 	return false
 }
 
-// ControlRecording performs one recording control action on the recorder at
-// mac: start, pause, resume, or stop. It returns the device state after the
-// verified transition — 1 recording, 2 paused, 0 idle — plus the new clip's
-// opaque name for start. Stop on an already idle device is a no-op success:
-// nothing is written to the device.
-//
-// The current state and the action's legality are verified before the action
-// command is written, and the state is verified again afterwards. The action
-// command itself is written exactly once and never resent, so a late ack
-// cannot produce a second action; an unverified outcome is a clear error.
-// Unknown actions are rejected before any credential read or connection.
+// ControlRecording returns the verified state after an action, plus the new clip ID on start.
 func ControlRecording(ctx context.Context, mac, action string) (int, string, error) {
 	plan, err := recPlanFor(strings.ToLower(strings.TrimSpace(action)))
 	if err != nil {
@@ -98,8 +67,6 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 	}
 	defer s.Close()
 
-	// Pre-check: the state must be known and the action legal from it. An
-	// unknown state (no or conflicting MCU&STE answer) refuses every action.
 	pre, err := queryState(ctx, s)
 	if err != nil {
 		return 0, "", fmt.Errorf("cannot %s: %w", plan.name, err)
@@ -120,9 +87,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 		}
 	}
 
-	// The action command is written exactly once — never resent, even when
-	// its ack is late. The write error is diagnostic only: the state read
-	// back below decides the outcome.
+	// A failed write can still have reached the recorder. Verify before returning.
 	writeErr := s.Write(AppPrefix + plan.cmd)
 	ack, name := recAckWindow(ctx, s, plan)
 
@@ -133,9 +98,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 	return 0, "", recUnverified(plan, writeErr, ack, post, postErr)
 }
 
-// RecordingState returns the device's current recording state from its own
-// status frames: 0 idle, 1 recording, 2 paused. It is read-only: it writes
-// exactly one query command (APP&STE) and never mutates device state.
+// RecordingState queries the recorder: 0 idle, 1 recording, 2 paused.
 func RecordingState(ctx context.Context, mac string) (int, error) {
 	s, err := recOpen(ctx, mac)
 	if err != nil {
@@ -145,9 +108,6 @@ func RecordingState(ctx context.Context, mac string) (int, error) {
 	return queryState(ctx, s)
 }
 
-// recOpen loads the session key, connects, and authenticates — the same
-// bring-up as the other pocket operations. The key stays in memory only and
-// is never part of any error or return value.
 func recOpen(ctx context.Context, mac string) (*bluez.Session, error) {
 	key, err := LoadSessionKey()
 	if err != nil {
@@ -164,9 +124,6 @@ func recOpen(ctx context.Context, mac string) (*bluez.Session, error) {
 	return s, nil
 }
 
-// queryState reads the current device state with a single APP&STE query.
-// A missing or conflicting answer is an error: the state must be verified
-// before any action is allowed, and no state is inferred from silence.
 func queryState(ctx context.Context, s *bluez.Session) (int, error) {
 	if err := s.Write(AppPrefix + "STE"); err != nil {
 		return 0, fmt.Errorf("write APP&STE: %w", err)
@@ -199,9 +156,6 @@ func queryState(ctx context.Context, s *bluez.Session) (int, error) {
 	return state, nil
 }
 
-// recQueryUSB reads USB mass storage mode with a single APP&GET&USB query.
-// Start refuses when the mode is on; an unverifiable answer is an error,
-// never a silent pass.
 func recQueryUSB(ctx context.Context, s *bluez.Session) (int, error) {
 	if err := s.Write(AppPrefix + "GET&USB"); err != nil {
 		return 0, fmt.Errorf("write APP&GET&USB: %w", err)
@@ -238,11 +192,6 @@ func recQueryUSB(ctx context.Context, s *bluez.Session) (int, error) {
 	return mode, nil
 }
 
-// recAckWindow drains recorder notifications for one action exchange, keeping
-// only the action's own ack (and the new clip's name for start). It ends
-// early once the ack arrives plus quietTail of silence; foreign frames are
-// ignored, never leaked into the result. The ack is corroborating evidence
-// only — the state read back after the action decides the outcome.
 func recAckWindow(ctx context.Context, s *bluez.Session, plan recPlan) (bool, string) {
 	var (
 		ack  bool
@@ -253,8 +202,6 @@ func recAckWindow(ctx context.Context, s *bluez.Session, plan recPlan) (bool, st
 			switch {
 			case plan.name == recStart && strings.HasPrefix(f, recSTAPrefix):
 				ack = true
-				// The clip name is opaque: keep it only as a safe path
-				// component, mirroring the listing rules (PLAN.md §1.3).
 				if n := f[len(recSTAPrefix):]; name == "" && isSafeID(n) {
 					name = n
 				}
@@ -267,9 +214,6 @@ func recAckWindow(ctx context.Context, s *bluez.Session, plan recPlan) (bool, st
 	return ack, name
 }
 
-// recUnverified describes an unverified action outcome: what was sent exactly
-// once, what was observed, and what the action required. It never contains
-// the session key.
 func recUnverified(plan recPlan, writeErr error, ack bool, post int, queryErr error) error {
 	var facts []string
 	if writeErr != nil {
@@ -287,7 +231,6 @@ func recUnverified(plan recPlan, writeErr error, ack bool, post int, queryErr er
 		plan.name, plan.cmd, strings.Join(facts, "; "), plan.expected)
 }
 
-// recAckName names the frame an action's exchange must produce.
 func recAckName(plan recPlan) string {
 	if plan.name == recStart {
 		return recSTAPrefix + "<name>"
@@ -295,7 +238,6 @@ func recAckName(plan recPlan) string {
 	return RspPrefix + plan.cmd
 }
 
-// recSTEState parses a well-formed MCU&STE&<n> frame, reporting the state.
 func recSTEState(f string) (int, bool) {
 	v, ok := strings.CutPrefix(f, recSTEPrefix)
 	if !ok || !allDigits(v) {
@@ -308,8 +250,7 @@ func recSTEState(f string) (int, bool) {
 	return n, true
 }
 
-// StateName names the documented recording states: 0 idle, 1 recording,
-// 2 paused. It backs both the package's error messages and the CLI output.
+// StateName formats a recorder state for display.
 func StateName(state int) string {
 	switch state {
 	case 0:

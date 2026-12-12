@@ -1,6 +1,4 @@
-// Package pocket holds the Pocket recorder protocol semantics on top of the
-// shared BlueZ session (internal/bluez): framing, session-key loading, the
-// one-command-at-a-time exchange windows, and the listing completeness rules.
+// Package pocket implements the Pocket recorder protocol.
 package pocket
 
 import (
@@ -23,24 +21,16 @@ const (
 	AppPrefix = "APP&"
 	RspPrefix = "MCU&"
 
-	// ReplyWindow is the fixed deadline for one command exchange. Advertising
-	// and the BlueZ duplicate-reply quirk (PLAN.md §5) make every reply
-	// potentially late or doubled; windows bound each exchange, end markers
-	// complete them early.
+	// ReplyWindow bounds one command exchange.
 	ReplyWindow = 5 * time.Second
 
-	// quietTail absorbs the BlueZ duplicate copies of a completed exchange
-	// before the next command is written (one command at a time).
+	// Allow the second ATT notification for a reply to arrive before the next command.
 	quietTail = 500 * time.Millisecond
 
-	// listAttempts bounds retries of an incomplete/rejected listing, with
-	// exchangePause between attempts so a late answer to the previous attempt
-	// cannot mix in (mirrors pocket-libre's list_files_complete).
 	listAttempts  = 2
 	exchangePause = 1500 * time.Millisecond
 )
 
-// deviceConfig is the subset of pocket-libre's config.toml this client reads.
 type deviceConfig struct {
 	Device struct {
 		SessionKey string `toml:"session_key"`
@@ -48,9 +38,6 @@ type deviceConfig struct {
 	} `toml:"device"`
 }
 
-// readDeviceConfig reads and decodes pocket-libre's config file, returning it
-// with the path it read. TOML parse errors are deliberately not surfaced
-// (parser output can quote file contents, which would leak the session key).
 func readDeviceConfig() (deviceConfig, string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -63,13 +50,13 @@ func readDeviceConfig() (deviceConfig, string, error) {
 	}
 	var cfg deviceConfig
 	if _, err := toml.Decode(string(data), &cfg); err != nil {
+		// Parse errors can quote the session key.
 		return deviceConfig{}, "", fmt.Errorf("parse %s: invalid TOML (parser output withheld to protect the session key)", path)
 	}
 	return cfg, path, nil
 }
 
-// LoadSessionKey reads the session key from pocket-libre's config at runtime.
-// The key is used in memory only: never printed, logged, or written out.
+// LoadSessionKey reads the saved Pocket Libre key.
 func LoadSessionKey() (string, error) {
 	cfg, path, err := readDeviceConfig()
 	if err != nil {
@@ -82,8 +69,6 @@ func LoadSessionKey() (string, error) {
 	return key, nil
 }
 
-// splitMessages strips NUL padding and splits coalesced notifications on MCU&
-// boundaries, mirroring pocket-libre's commands.py split_messages.
 func splitMessages(text string) []string {
 	text = strings.ReplaceAll(text, "\x00", "")
 	text = strings.TrimSpace(text)
@@ -104,7 +89,6 @@ func splitMessages(text string) []string {
 			break
 		}
 		if i > 0 {
-			// Text before this MCU& is its own segment (as re.split keeps it).
 			if s := strings.TrimSpace(rest[:i]); s != "" {
 				frames = append(frames, s)
 			}
@@ -121,11 +105,7 @@ func splitMessages(text string) []string {
 	return frames
 }
 
-// collect drains recorder notifications, keeping frames that satisfy pred,
-// until the deadline or caller cancellation. When done is non-nil and reports
-// true, collect stops after quietTail of channel silence: the protocol's end
-// marker/count is the completion condition; the quiet tail only absorbs
-// duplicate copies.
+// After done reports completion, keep collecting briefly to catch duplicate replies.
 func collect(ctx context.Context, sigCh <-chan *dbus.Signal, deadline time.Time, pred func(string) bool, done func() bool) []string {
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
@@ -165,9 +145,6 @@ func collect(ctx context.Context, sigCh <-chan *dbus.Signal, deadline time.Time,
 	}
 }
 
-// authenticate sends APP&SK&<key> and waits for the device's answer. The
-// underlying write error is deliberately suppressed (it travels with the
-// key); only the device's answer decides.
 func authenticate(ctx context.Context, s *bluez.Session, key string) error {
 	if err := s.Write(AppPrefix + "SK&" + key); err != nil {
 		return errors.New("auth write failed (underlying D-Bus error suppressed)")
@@ -192,8 +169,6 @@ func isBATFrame(f string) bool {
 	return f == RspPrefix+"BAT" || strings.HasPrefix(f, RspPrefix+"BAT&")
 }
 
-// oneBattery parses one well-formed MCU&BAT&<n> frame, reporting the battery
-// percentage (0–100).
 func oneBattery(f string) (int, bool) {
 	v, ok := strings.CutPrefix(f, RspPrefix+"BAT&")
 	if !ok {
@@ -206,8 +181,6 @@ func oneBattery(f string) (int, bool) {
 	return n, true
 }
 
-// validatedBattery returns the battery percentage from the first well-formed
-// MCU&BAT&<n> reply (0–100), or false if none is.
 func validatedBattery(frames []string) (int, bool) {
 	for _, f := range frames {
 		if n, ok := oneBattery(f); ok {
@@ -217,9 +190,7 @@ func validatedBattery(frames []string) (int, bool) {
 	return 0, false
 }
 
-// Battery authenticates with the saved session key and reads the battery
-// percentage, returning it with the number of BAT frames received within
-// ReplyWindow. Backs cmd/bleprobe.
+// Battery returns the percentage and the number of BAT replies.
 func Battery(ctx context.Context, mac string) (pct, replies int, err error) {
 	key, err := LoadSessionKey()
 	if err != nil {
@@ -244,9 +215,7 @@ func Battery(ctx context.Context, mac string) (pct, replies int, err error) {
 	return pct, len(frames), nil
 }
 
-// List connects, authenticates, and returns every recording date with its
-// complete file listing. A date whose listing is missing, conflicting, or
-// short of its announced end count is an error — never an empty result.
+// List returns only a complete, count-checked recording inventory.
 func List(ctx context.Context, mac string) ([]DateFiles, error) {
 	key, err := LoadSessionKey()
 	if err != nil {
@@ -263,10 +232,6 @@ func List(ctx context.Context, mac string) ([]DateFiles, error) {
 	return listDevice(ctx, s)
 }
 
-// listDevice performs the complete-listing exchange on an already-authenticated
-// session: every announced date, each with its complete file listing. The
-// completeness rules live in the parsers (listing.go); a short or conflicting
-// answer is an error, never a partial result.
 func listDevice(ctx context.Context, s *bluez.Session) ([]DateFiles, error) {
 	dates, err := exchangeDirs(ctx, s)
 	if err != nil {
@@ -283,7 +248,6 @@ func listDevice(ctx context.Context, s *bluez.Session) ([]DateFiles, error) {
 	return out, nil
 }
 
-// exchangeDirs sends APP&LIST_DIRS and keeps the first complete answer.
 func exchangeDirs(ctx context.Context, s *bluez.Session) ([]string, error) {
 	var lastErr error
 	for attempt := 1; attempt <= listAttempts; attempt++ {
@@ -307,7 +271,6 @@ func exchangeDirs(ctx context.Context, s *bluez.Session) ([]string, error) {
 	return nil, fmt.Errorf("LIST_DIRS incomplete after %d attempts: %w", listAttempts, lastErr)
 }
 
-// exchangeFiles sends APP&LIST&<date> and keeps the first complete answer.
 func exchangeFiles(ctx context.Context, s *bluez.Session, date string) ([]Recording, error) {
 	var lastErr error
 	for attempt := 1; attempt <= listAttempts; attempt++ {

@@ -1,12 +1,5 @@
 package pocket
 
-// BLE download slice (PLAN.md §1.4, M2): one U& exchange per invocation.
-// Frames are classified by characteristic path (never by payload content),
-// audio is assembled by internal/transfer, and the result is committed
-// atomically. A download writes exactly three protocol commands to the device:
-// session auth, the APP&STE state query, and the U&<date>&<name> request —
-// no delete, no device state changes beyond that.
-
 import (
 	"context"
 	"errors"
@@ -25,25 +18,11 @@ const (
 	uPrefix  = RspPrefix + "U&"
 	offFrame = RspPrefix + "OFF"
 
-	// audioRateBPS is the recorder's audio rate: 32 kbps CBR mono MP3 is
-	// 4000 bytes/s (PLAN.md §1.1). The stream budget scales with it.
-	audioRateBPS = 4000
-
-	// streamSlack is the fixed part of the stream budget (connect/setup
-	// jitter, slow starts); the real-time part is 2× size/audioRateBPS.
-	streamSlack = 30 * time.Second
+	audioRateBPS = 4000 // 32 kbps MP3
+	streamSlack  = 30 * time.Second
 )
 
-// Download fetches one recording over BLE and publishes it atomically at
-// output. The device receives exactly three writes: session auth, the
-// APP&STE state query, and the U&<date>&<name> transfer request. The file
-// commits only after the device's explicit MCU&OFF end marker and an exact
-// retained-byte count; every failure path (including ctx cancellation)
-// removes the .part file, so partial data never lands under the final name
-// and an existing output is never replaced. Only the confirmed transfer
-// window is counted: audio arriving before the MCU&U&<size> announcement
-// (e.g. live-recording audio a busy device streams on A1) is discarded,
-// not counted.
+// Download fetches one recording over BLE, requiring MCU&OFF and the announced byte count.
 func Download(ctx context.Context, mac, date, name, output string) (transfer.Counts, error) {
 	if !isSafeID(date) {
 		return transfer.Counts{}, fmt.Errorf("unsafe recording date %q", date)
@@ -51,8 +30,6 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 	if !isSafeID(name) {
 		return transfer.Counts{}, fmt.Errorf("unsafe recording name %q", name)
 	}
-	// Fail before touching the device: a verified download never replaces an
-	// existing file (saveDownload enforces this again at commit time).
 	if _, err := os.Lstat(output); err == nil {
 		return transfer.Counts{}, fmt.Errorf("output %s already exists; refusing to clobber", output)
 	}
@@ -75,8 +52,7 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 	if state != 0 {
 		return transfer.Counts{}, fmt.Errorf("the recorder is %s (MCU&STE&%d); stop the recording before downloading", StateName(state), state)
 	}
-	// Audio must be subscribed before U&: without a subscriber the device
-	// ends any transfer at once (PLAN.md §1.4).
+	// Without an audio subscriber the recorder ends the transfer immediately.
 	mtu, err := s.SubscribeAudio(ctx)
 	if err != nil {
 		return transfer.Counts{}, err
@@ -96,17 +72,9 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 	return counts, nil
 }
 
-// exchangeDownload runs one U& exchange: request the recording, assemble the
-// audio stream into w, and require the explicit MCU&OFF end marker plus an
-// exact retained-byte count. Command frames are classified as text on the
-// command characteristic; audio is raw bytes classified by characteristic
-// path. Only the window from the MCU&U&<size> announcement to MCU&OFF is
-// counted.
 func exchangeDownload(ctx context.Context, s *bluez.Session, date, name string, maxPayload int, w io.Writer) (transfer.Counts, error) {
 	var ex uExchange
 	var ble *transfer.BLE
-	// ReplyWindow bounds the size announcement; once the size is known the
-	// timer is re-armed with the size-scaled stream budget.
 	timer := time.NewTimer(ReplyWindow)
 	defer timer.Stop()
 	if err := s.Write(AppPrefix + "U&" + date + "&" + name); err != nil {
@@ -119,10 +87,7 @@ func exchangeDownload(ctx context.Context, s *bluez.Session, date, name string, 
 				return transfer.Counts{}, errors.New("the BlueZ connection closed the notification channel mid-download")
 			}
 			if s.IsAudio(sig) {
-				// Raw MP3: never text-decode or split audio. An empty
-				// notification carries no bytes; everything before the
-				// announcement is outside the confirmed transfer window
-				// and is not counted.
+				// Audio before the size announcement can belong to a live recording.
 				raw := bluez.NotificationBytes(sig)
 				if len(raw) == 0 || ble == nil {
 					continue
@@ -144,8 +109,6 @@ func exchangeDownload(ctx context.Context, s *bluez.Session, date, name string, 
 						return transfer.Counts{}, err
 					}
 					ble = b
-					// Re-arm for the size-scaled stream budget (drain first:
-					// the only portable Reset pattern).
 					if !timer.Stop() {
 						select {
 						case <-timer.C:
@@ -155,9 +118,6 @@ func exchangeDownload(ctx context.Context, s *bluez.Session, date, name string, 
 					timer.Reset(streamBudget(ex.size))
 				}
 			}
-			// Completion: explicit end marker + exact retained count. OFF is
-			// the device's last word on a transfer, so a short count with
-			// OFF seen is final, not waitable.
 			if ex.off && ble != nil {
 				if got := ble.Counts().Retained; got != ex.size {
 					return transfer.Counts{}, fmt.Errorf("device ended the transfer (MCU&OFF) after %d of %d bytes", got, ex.size)
@@ -178,11 +138,6 @@ func exchangeDownload(ctx context.Context, s *bluez.Session, date, name string, 
 	}
 }
 
-// uExchange classifies the command-characteristic frames of one U& exchange:
-// the MCU&U&<size> announcement and the MCU&OFF end marker. Audio is
-// classified by characteristic path (Session.IsAudio), never by content.
-// Malformed or conflicting controls reject the exchange — an incomplete
-// download is an error, never a silently short file.
 type uExchange struct {
 	size    int64
 	sizeSet bool
@@ -212,8 +167,6 @@ func (x *uExchange) frame(f string) {
 		x.size = n
 		x.sizeSet = true
 	}
-	// Any other frame (BAT, STA, DIRS, duplicate SK&OK, …) is foreign to
-	// this exchange and ignored.
 }
 
 func (x *uExchange) rejectf(format string, args ...any) {
@@ -222,19 +175,11 @@ func (x *uExchange) rejectf(format string, args ...any) {
 	}
 }
 
-// streamBudget bounds one audio stream: the recorder emits audio at its CBR
-// rate, so give the transfer twice real time plus fixed slack.
 func streamBudget(size int64) time.Duration {
 	return time.Duration(float64(size)/audioRateBPS*float64(time.Second))*2 + streamSlack
 }
 
-// saveDownload atomically publishes a fully verified download to path. It
-// streams receive's output into a same-directory .part file and commits by
-// hard link — which fails rather than clobbering an existing destination —
-// only after receive returns nil. Every failure path (including ctx
-// cancellation surfaced through receive) removes the .part file, so partial
-// data never lands under the final name. The Wi-Fi transfer reuses this
-// commit path; its verification lives in its own receive step.
+// Linking publishes the verified file atomically without replacing an existing output.
 func saveDownload(path string, receive func(io.Writer) error) error {
 	if _, err := os.Lstat(path); err == nil {
 		return fmt.Errorf("%s already exists; refusing to clobber", path)

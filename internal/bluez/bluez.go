@@ -1,7 +1,4 @@
-// Package bluez is the shared Linux BlueZ session for the Pocket recorder:
-// discovery (LE-filtered scan), LE bearer preference, bounded connect with
-// retry, GATT characteristic resolution by UUID, and notification delivery.
-// Protocol semantics (framing, auth, listing rules) live in internal/pocket.
+// Package bluez opens and manages Pocket GATT sessions on Linux.
 package bluez
 
 import (
@@ -15,22 +12,16 @@ import (
 )
 
 const (
-	// GATT map (documented 1.3.3–1.8, re-verified on fw 26.11; PLAN.md §5).
-	// 001120a3 carries commands AND their replies (write without response);
-	// 001120a1 (A1) carries the raw MP3 audio of a U& download as plain
-	// notifications. Without an audio subscriber the device ends any transfer
-	// at once (PLAN.md §1.4).
+	// A3 carries commands and replies; A1 carries raw audio.
 	VendorServiceUUID = "001120a0-2233-4455-6677-889912345678"
 	CmdCharUUID       = "001120a3-2233-4455-6677-889912345678"
 	AudioCharUUID     = "001120a1-2233-4455-6677-889912345678"
 
 	bluezDest = "org.bluez"
 
-	// Bounds. Advertising is intermittent (gaps of 30 s+ are documented), so
-	// discovery is a best-effort window, not a guarantee.
-	callTimeout     = 5 * time.Second  // every non-connect D-Bus call, incl. cleanup
-	connectTimeout  = 20 * time.Second // Device1.Connect; guards the dual-bearer hang
-	openAttempts    = 2                // whole bring-up retried; each attempt is cleaned up
+	callTimeout     = 5 * time.Second
+	connectTimeout  = 20 * time.Second
+	openAttempts    = 2
 	retryPause      = 1500 * time.Millisecond
 	discoveryWindow = 12 * time.Second
 	resolvedTimeout = 15 * time.Second
@@ -38,12 +29,10 @@ const (
 	signalQueueSize = 256
 )
 
-// ObjectMap is the typed GetManagedObjects reply: object path -> interface ->
-// property name -> value. Characteristics are matched by UUID, never handle.
+// ObjectMap is the GetManagedObjects reply, indexed by path and interface.
 type ObjectMap map[dbus.ObjectPath]map[string]map[string]dbus.Variant
 
-// Session is one BlueZ connection to the recorder, holding the notification
-// subscription and the device link. Close is idempotent and always bounded.
+// Session owns one recorder link and its notification subscriptions.
 type Session struct {
 	ctx       context.Context
 	conn      *dbus.Conn
@@ -57,21 +46,14 @@ type Session struct {
 	closed    bool
 }
 
-// Open brings up a session for the recorder at mac, retrying the whole
-// bring-up (discovery → LE bearer preference → connect → service resolution →
-// notify subscription). Every failed attempt is torn down before the next one
-// starts, so no pending Connect, notification subscription, or discovery scan
-// leaks between attempts or into the caller.
+// Open connects, resolves GATT services, and subscribes to recorder replies.
 func Open(ctx context.Context, mac string) (*Session, error) {
 	mac, err := NormalizeMAC(mac)
 	if err != nil {
 		return nil, err
 	}
-	// The default godbus signal handler reorders signals under backpressure
-	// (one goroutine per signal once the channel buffer fills). The download
-	// exchange needs ordered command/audio delivery on the single signal
-	// channel, so use the sequential handler, which guarantees bus order.
-	// Each Open gets a private connection; Session.Close closes it.
+	// The default handler can reorder signals under backpressure. Downloads
+	// depend on receiving command and audio notifications in bus order.
 	conn, err := dbus.ConnectSystemBus(dbus.WithSignalHandler(dbus.NewSequentialSignalHandler()))
 	if err != nil {
 		return nil, fmt.Errorf("connect to the system D-Bus: %w", err)
@@ -113,9 +95,6 @@ func openOnce(ctx context.Context, conn *dbus.Conn, mac string) (*Session, error
 	}
 	s.device = device
 
-	// Best effort, mirrors pocket-libre's _prefer_le_bearer(): applied after
-	// discovery and before Connect. Only the MAC/device object is involved —
-	// never the session key.
 	s.preferLEBearer()
 
 	if err := s.connect(); err != nil {
@@ -135,23 +114,15 @@ func openOnce(ctx context.Context, conn *dbus.Conn, mac string) (*Session, error
 	return s, nil
 }
 
-// Signals returns the channel carrying BlueZ notification signals for the
-// command characteristic. The consumer must drain it promptly; the buffer is
-// bounded to avoid stalling the D-Bus read loop.
+// Signals returns ordered notifications for all subscribed characteristics.
 func (s *Session) Signals() <-chan *dbus.Signal { return s.sigCh }
 
-// NotificationText returns the raw notification payload carried by a BlueZ
-// PropertiesChanged signal on a GATT characteristic (changed["Value"] as
-// string), or "" when the signal carries no Value. MCU& framing is applied
-// by the caller (internal/pocket). Audio characteristics carry binary MP3:
-// use NotificationBytes for those.
+// NotificationText returns the raw notification value as text.
 func NotificationText(sig *dbus.Signal) string {
 	return string(NotificationBytes(sig))
 }
 
-// NotificationBytes returns the raw notification payload carried by a BlueZ
-// PropertiesChanged signal (changed["Value"] as []byte), or nil when the
-// signal carries no Value.
+// NotificationBytes extracts the raw value from a characteristic signal.
 func NotificationBytes(sig *dbus.Signal) []byte {
 	if len(sig.Body) < 2 {
 		return nil
@@ -171,10 +142,7 @@ func NotificationBytes(sig *dbus.Signal) []byte {
 	return raw
 }
 
-// Write sends one payload to the command characteristic as a write
-// without response ({"type": "command"} — exactly what bleak 3.1.0's BlueZ
-// backend sends for response=False). One command at a time: the caller owns
-// the ordering.
+// Write sends a GATT write without response; callers serialize exchanges.
 func (s *Session) Write(payload string) error {
 	ctx, cancel := bounded()
 	defer cancel()
@@ -183,9 +151,7 @@ func (s *Session) Write(payload string) error {
 			[]byte(payload), map[string]dbus.Variant{"type": dbus.MakeVariant("command")}).Err
 }
 
-// Close releases the notification subscriptions, match rules, device link, and
-// bus connection. All steps are bounded best effort, run even if the caller's
-// context is cancelled, and Close may be called more than once.
+// Close releases the session even after caller cancellation.
 func (s *Session) Close() {
 	if s == nil || s.closed {
 		return
@@ -195,9 +161,6 @@ func (s *Session) Close() {
 	s.conn.Close()
 }
 
-// teardown cleans up whatever the session (or an in-flight bring-up attempt)
-// established: both notification subscriptions, every match rule, the signal
-// channel, and the device link.
 func (s *Session) teardown() {
 	if s.audio != "" {
 		bestEffort(s.conn, s.audio, "org.bluez.GattCharacteristic1.StopNotify")
@@ -210,7 +173,7 @@ func (s *Session) teardown() {
 		s.conn.RemoveSignal(s.sigCh)
 	}
 	if s.device != "" {
-		// Cancels any pending server-side Connect too (PLAN.md §5).
+		// Disconnect also cancels a pending server-side Connect.
 		bestEffort(s.conn, s.device, "org.bluez.Device1.Disconnect")
 	}
 }
@@ -235,8 +198,6 @@ func NormalizeMAC(s string) (string, error) {
 	return s, nil
 }
 
-// ── ObjectManager discovery (one parser for adapter/device/service/char) ──
-
 func (s *Session) getManagedObjects() (ObjectMap, error) {
 	objs := ObjectMap{}
 	ctx, cancel := bounded()
@@ -254,8 +215,6 @@ func bounded() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), callTimeout)
 }
 
-// findInterface returns the first object path owning the given interface,
-// found through the ObjectManager map (no Introspect XML needed).
 func (s *Session) findInterface(iface string) (dbus.ObjectPath, error) {
 	objs, err := s.getManagedObjects()
 	if err != nil {
@@ -282,7 +241,6 @@ func findDevice(objs ObjectMap, mac string) (dbus.ObjectPath, bool) {
 	return "", false
 }
 
-// findByUUID returns objects with the given UUID and parent link.
 func findByUUID(objs ObjectMap, iface, uuid, parentProperty string, parent dbus.ObjectPath) []dbus.ObjectPath {
 	target := normalizeUUID(uuid)
 	var out []dbus.ObjectPath
@@ -298,11 +256,7 @@ func findByUUID(objs ObjectMap, iface, uuid, parentProperty string, parent dbus.
 	return out
 }
 
-// findVendorChar locates a characteristic of the vendor GATT service through
-// the documented BlueZ typed link: the vendor GattService1's Device property
-// points at our device object, and the characteristic's Service property
-// points at that service. Addressed by UUID, never by handle (handles shifted
-// on fw 26.11; PLAN.md §5).
+// Use UUIDs and parent links: firmware updates can move GATT handles.
 func (s *Session) findVendorChar(uuid string) (dbus.ObjectPath, error) {
 	objs, err := s.getManagedObjects()
 	if err != nil {
@@ -319,9 +273,6 @@ func (s *Session) findVendorChar(uuid string) (dbus.ObjectPath, error) {
 	return chars[0], nil
 }
 
-// ensureDiscovered returns the Device1 object path for the MAC, running a
-// bounded LE-only discovery window only when BlueZ does not know the device yet
-// (advertising is intermittent; a connected device stops advertising).
 func (s *Session) ensureDiscovered(mac string) (dbus.ObjectPath, error) {
 	objs, err := s.getManagedObjects()
 	if err != nil {
@@ -330,11 +281,7 @@ func (s *Session) ensureDiscovered(mac string) (dbus.ObjectPath, error) {
 	if path, ok := findDevice(objs, mac); ok {
 		return path, nil
 	}
-	// LE discovery filter before the scan: restricts this caller's discovery to
-	// the LE bearer (the device is BLE-only but dual-mode; without the filter
-	// BlueZ may create/attach a BREDR device object). Per-caller and dies with
-	// our connection. Best effort — an InProgress error means another client is
-	// already scanning, which also populates the object map we poll below.
+	// BlueZ can discover this device over Classic, but its recorder service uses LE.
 	bestEffortFilter(s.conn, s.adapter, map[string]dbus.Variant{"Transport": dbus.MakeVariant("le")})
 	bestEffort(s.conn, s.adapter, "org.bluez.Adapter1.StartDiscovery")
 	deadline := time.Now().Add(discoveryWindow)
@@ -361,11 +308,6 @@ func (s *Session) ensureDiscovered(mac string) (dbus.ObjectPath, error) {
 }
 
 func (s *Session) connect() error {
-	// One bounded Connect per bring-up attempt: Open owns the retry loop, and
-	// teardown cancels a pending server-side Connect after each failed
-	// attempt (a timed-out Connect otherwise survives the caller's timeout;
-	// PLAN.md §5). Derived from the caller's ctx so cancellation (Ctrl-C)
-	// aborts the dual-bearer hang immediately.
 	ctx, cancel := context.WithTimeout(s.ctx, connectTimeout)
 	err := s.conn.Object(bluezDest, s.device).
 		CallWithContext(ctx, "org.bluez.Device1.Connect", 0).Err
@@ -379,8 +321,7 @@ func (s *Session) connect() error {
 	return fmt.Errorf("Device1.Connect failed (%v): is the device awake and not already connected elsewhere?", err)
 }
 
-// waitServicesResolved polls org.bluez.Device1.ServicesResolved through an
-// explicit Properties.Get call (the interface prefix is required).
+// BlueZ can report Connected before GATT service discovery finishes.
 func (s *Session) waitServicesResolved() error {
 	deadline := time.Now().Add(resolvedTimeout)
 	for {
@@ -406,10 +347,6 @@ func (s *Session) waitServicesResolved() error {
 	}
 }
 
-// subscribe installs the scoped PropertiesChanged match rule and starts
-// notification delivery BEFORE the first write, so the auth reply cannot be
-// missed. Signals are read straight off the channel by the caller (no
-// collector goroutine).
 func (s *Session) subscribe() error {
 	s.sigCh = make(chan *dbus.Signal, signalQueueSize)
 	s.conn.Signal(s.sigCh)
@@ -435,14 +372,7 @@ func (s *Session) subscribe() error {
 	return nil
 }
 
-// SubscribeAudio resolves the audio notification characteristic (A1) through
-// the vendor service's typed link, extends the match rules, and starts its
-// notifications, returning the characteristic's negotiated ATT MTU (the BlueZ
-// GattCharacteristic1.MTU property; the notification payload limit is MTU-3).
-// Call it before any download command: without an audio subscriber the device
-// ends any transfer at once (PLAN.md §1.4). Audio notifications then arrive on
-// the session's single ordered signal channel; classify them with IsAudio.
-// The subscription is registered for clean Close.
+// SubscribeAudio enables audio notifications and returns the negotiated ATT MTU.
 func (s *Session) SubscribeAudio(ctx context.Context) (uint16, error) {
 	if s == nil || s.closed {
 		return 0, errors.New("bluez: session closed")
@@ -454,7 +384,7 @@ func (s *Session) SubscribeAudio(ctx context.Context) (uint16, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Registered before the calls below so Close always stops the notification.
+	// Register first so Close tears down a partial subscription.
 	s.audio = path
 	matchOpts := []dbus.MatchOption{
 		dbus.WithMatchSender(bluezDest),
@@ -480,17 +410,11 @@ func (s *Session) SubscribeAudio(ctx context.Context) (uint16, error) {
 	return mtu, nil
 }
 
-// IsAudio reports whether a signal carries a notification from the audio
-// characteristic (A1) rather than the command characteristic. Both arrive on
-// the session's single ordered channel (bus delivery order); receivers must
-// classify by characteristic path, never by payload content.
+// IsAudio identifies notifications from A1 by characteristic path.
 func (s *Session) IsAudio(sig *dbus.Signal) bool {
 	return s != nil && sig != nil && s.audio != "" && sig.Path == s.audio
 }
 
-// charMTU reads the negotiated ATT MTU from a characteristic's
-// GattCharacteristic1.MTU property (uint16 in the BlueZ API; PLAN.md §5
-// measured 247 on the audio characteristic).
 func (s *Session) charMTU(ctx context.Context, path dbus.ObjectPath) (uint16, error) {
 	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
@@ -533,12 +457,7 @@ func (s *Session) removeMatch() {
 	s.matchOpts = nil
 }
 
-// preferLEBearer tells BlueZ to use the LE bearer for this BLE-only device
-// instead of trying BR/EDR first (the dual-bearer hang, PLAN.md §5). On
-// BlueZ 5.88 this is a direct Properties.Set on the discovered device; it is
-// optional/experimental on older BlueZ, so the call is deliberately best
-// effort — the bounded connect timeout plus its diagnostic is the safety net
-// if the preference cannot be set.
+// Prefer LE to avoid the Classic connect hang; older BlueZ may lack this property.
 func (s *Session) preferLEBearer() {
 	ctx, cancel := bounded()
 	defer cancel()
@@ -547,16 +466,12 @@ func (s *Session) preferLEBearer() {
 			"org.bluez.Device1", "PreferredBearer", dbus.MakeVariant("le")).Err
 }
 
-// bestEffortFilter sets the caller's discovery filter (a{sv}); an InProgress
-// error just means another client's scan is already running.
 func bestEffortFilter(conn *dbus.Conn, path dbus.ObjectPath, filter map[string]dbus.Variant) {
 	ctx, cancel := bounded()
 	defer cancel()
 	_ = conn.Object(bluezDest, path).CallWithContext(ctx, "org.bluez.Adapter1.SetDiscoveryFilter", 0, filter).Err
 }
 
-// bestEffort runs a cleanup D-Bus method (StopNotify, Disconnect,
-// Start/StopDiscovery) with a bounded timeout and ignores the result.
 func bestEffort(conn *dbus.Conn, path dbus.ObjectPath, method string) {
 	ctx, cancel := bounded()
 	defer cancel()
