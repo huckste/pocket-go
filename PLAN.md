@@ -594,9 +594,25 @@ MCU&BAT&71 (2 BAT replies in 5s)
   directed scan for the SSID (NetworkManager `RequestScan` with `ssids`),
   activate on the found AP object, then wait for `&0&1`. If `&0&2` never
   arrives, `WIFIC` and raise once more.
+- With the directed scan in `hostwifi.Join`, three transfers succeeded; one
+  associated in 0.13 s, two still failed their first association because
+  the lab script joins before `&0&2`. The readiness gate belongs in the
+  Go Wi-Fi command.
 - BLE "drops" seen in back-to-back lab runs were BlueZ still reporting the
   previous `Connected=true` link without resolved services; btmon showed no
   HCI disconnect. Wait for `ServicesResolved` before using a reused link.
+
+### 2026-12-12 — Go CLI verified on the recorder (M1/M2)
+
+- `pocket download` over BLE: the fixture (78,640 raw, 3,574 removed, 75,066
+  kept) and the 35-second clip (148,300 raw, 6,562 removed, 141,738 kept)
+  both match the verified copies by SHA-256. An existing output is refused.
+- `pocket record start|pause|resume|stop` produced recording, paused,
+  recording, idle as reported by `STE`; `stop` when idle is a no-op.
+- `pocket delete` removed a self-made clip, proven by a complete re-listing;
+  repeating it sent nothing and reported the clip absent.
+- The recorder clock is UTC: the clip started at 12:53 EST was named
+  `20261212175321`.
 
 ## 6. Source map (Python → Go)
 
