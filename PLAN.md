@@ -4,9 +4,8 @@ Plan created 2026-12-12 from a piece-by-piece read of `/home/huckstes/Projects/p
 (Python reference implementation, MIT). Target: **Go on Linux (BlueZ D-Bus)**.
 A C# port may follow later; the WiFi half is plain TCP + `nmcli`/`netsh` in any language.
 
-**Current scope:** a standalone Linux Go BAT probe and a Python reference capture of
-listing and BLE download for the test clip. The full CLI and transport interface
-remain follow-up work.
+**Current scope:** see [HANDOFF.md](HANDOFF.md) for verified commands and the
+remaining work on V12 Wi-Fi transfers and the local recorder app.
 
 **Product goal:** a minimal, reliable local Go client with both BLE and Wi-Fi recording
 transfer. Use Pocket Libre as a protocol reference and a comparison point. Use
@@ -251,9 +250,9 @@ Sequence from older firmware. See §5 for the measured V12 differences:
    Everything is gated on M0; keep constants overridable.
 2. **Write-without-response over BlueZ D-Bus** — verified using
    `GattCharacteristic1.WriteValue` with `type=command` on `001120a3`.
-3. **Notification duplication on Linux** — duplicate command replies and repeated audio
-   tails were observed (§5). The source of the command duplicates is still unknown; the
-   audio count has to be checked at transfer end and after verified deduplication.
+3. **Notification duplication on Linux** — BlueZ delivers both the standard ATT
+   notification and the multiple-value notification (§5). The audio count is
+   checked at transfer end and after verified deduplication.
 4. **MTU** — the 244+192 block pattern assumes MTU 247; if 26.11 negotiates differently the
    dedup heuristic's block boundaries shift. Keep the same "identical to the notification
    that closed a block" rule and verify.
@@ -613,6 +612,19 @@ MCU&BAT&71 (2 BAT replies in 5s)
   repeating it sent nothing and reported the clip absent.
 - The recorder clock is UTC: the clip started at 12:53 EST was named
   `20261212175321`.
+
+### 2026-12-12 — OpenCode handback connection check
+
+- The first production `pocket list` timed out waiting for BlueZ
+  `ServicesResolved`. BlueZ subsequently dropped the cached device object.
+  A fresh LE scan found the advertisement, and the same command listed all
+  six clips with the fixture intact. This shows discovery/reconnect recovery;
+  the cause of the first unresolved link is still unknown.
+- A separate unauthenticated connection attempt reproduced
+  `le-connection-abort-by-local` after a fresh advertisement. HCI showed an
+  LE Enhanced Connection Complete success, then a disconnect with reason
+  `0x3e` (Connection Failed to be Established). This failure occurred below
+  GATT before the application sent any protocol command.
 
 ## 6. Source map (Python → Go)
 
