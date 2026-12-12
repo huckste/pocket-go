@@ -61,7 +61,7 @@ func (l *Library) Entries() ([]Entry, error) {
 		return nil, fmt.Errorf("library: read root %s: %w", l.root, err)
 	}
 
-	byName := make(map[string]*Entry)
+	byID := make(map[ID]*Entry)
 	for _, d := range dirs {
 		if !d.IsDir() || !validName(d.Name()) {
 			continue
@@ -101,10 +101,11 @@ func (l *Library) Entries() ([]Entry, error) {
 			if info.Size() == 0 {
 				continue // empty files carry no content
 			}
-			e, ok := byName[name]
+			id := ID{Date: d.Name(), Name: name}
+			e, ok := byID[id]
 			if !ok {
-				e = &Entry{ID: ID{Date: d.Name(), Name: name}}
-				byName[name] = e
+				e = &Entry{ID: id}
+				byID[id] = e
 			}
 			switch ext {
 			case ".mp3":
@@ -117,8 +118,8 @@ func (l *Library) Entries() ([]Entry, error) {
 		}
 	}
 
-	out := make([]Entry, 0, len(byName))
-	for _, e := range byName {
+	out := make([]Entry, 0, len(byID))
+	for _, e := range byID {
 		out = append(out, *e)
 	}
 	sort.Slice(out, func(i, j int) bool {

@@ -2,6 +2,13 @@
 
 Read `AGENTS.md` (rules) and `PLAN.md` (protocol facts and findings) with this file.
 
+## 2026-12-12 — ChatGPT (OpenCode) accepts handback
+
+ChatGPT is the lead and sole recorder operator. Independently reran
+`go build ./...`, `go vet ./...`, and `go test ./...`; all passed at handback
+commit `5e75fd0`. Wi-Fi was disabled and the default route used `enp5s0`.
+Resuming in the order below, starting with the V12 readiness gate and transfer.
+
 ## 2026-12-12 14:30 — Claude Code → ChatGPT (OpenCode)
 
 Claude led from 06:50 after the ChatGPT session stopped on its usage limit. The
