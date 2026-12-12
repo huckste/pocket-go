@@ -6,11 +6,10 @@
 // silently truncated. Windows are embedded through the caller-supplied Embed
 // function (the only place transcript text leaves this package), scored by
 // cosine similarity against the query, and reduced to one best excerpt per
-// recording (Document.ID), highest score first with document input order
-// breaking ties.
+// recording (Document.ID), highest score first with ties broken by ID.
 //
-// Chunk embeddings are cached in memory and, when compact, privately on disk
-// under cacheDir, content-addressed by model and chunk fingerprint: identical
+// Chunk embeddings are cached in memory and privately on disk under cacheDir,
+// content-addressed by model and chunk fingerprint: identical
 // chunks embed once, changed transcript text or a changed model simply produces
 // new keys (old entries become unreachable, never wrongly reused), and a corrupt
 // cache file is removed and its embedding recomputed. The package performs no
@@ -59,11 +58,7 @@ const (
 
 	// chunkOverlap words are shared by consecutive chunks, so a phrase that
 	// spans a chunk boundary still matches some chunk whole.
-	chunkOverlap = 60
-
-	// maxCacheEntryBytes caps one disk-cached embedding ("cache only if
-	// compact"); anything larger stays memory-only for the process lifetime.
-	maxCacheEntryBytes = 8 << 20
+	chunkOverlap = 50
 )
 
 // Index is a single-model search index. It is safe for concurrent use; each
@@ -93,9 +88,9 @@ func New(cacheDir, model string, embed Embed) *Index {
 
 // Search embeds the query and every document chunk that is not already cached,
 // ranks chunks by cosine similarity, and returns at most limit hits: the best
-// chunk of each distinct Document.ID, highest score first. Equal scores keep
-// document input order (stable). limit <= 0 returns no hits; an empty or
-// whitespace-only query is an error. Transcript text never appears in errors.
+// chunk of each distinct Document.ID, highest score first. Equal scores are
+// ordered by ID. limit <= 0 returns no hits; an empty or whitespace-only
+// query is an error. Transcript text never appears in errors.
 func (ix *Index) Search(ctx context.Context, query string, docs []Document, limit int) ([]Hit, error) {
 	if ix == nil || ix.embed == nil {
 		return nil, errors.New("search: no embed function")
@@ -160,13 +155,9 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 		ix.writeDisk(fp, vecs[1+i]) // best-effort; search never depends on it
 	}
 
-	// Score every chunk, then rank: stable sort keeps input order on equal
-	// scores, and the first hit per ID is that recording's best chunk.
+	// Score every chunk, then rank: highest score first, equal scores by ID,
+	// and the first hit per ID is that recording's best chunk.
 	cands := make([]Hit, 0, len(docs))
-	for _, chs := range chunkTexts {
-		cands = append(cands, Hit{}) // capacity hint only; replaced below
-	}
-	cands = cands[:0]
 	for i := range docs {
 		for j, fp := range fingerprints[i] {
 			v, ok := ix.memGet(fp) // invariant: every fp is cached by now
@@ -180,7 +171,12 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 			})
 		}
 	}
-	sort.SliceStable(cands, func(a, b int) bool { return cands[a].Score > cands[b].Score })
+	sort.SliceStable(cands, func(a, b int) bool {
+		if cands[a].Score != cands[b].Score {
+			return cands[a].Score > cands[b].Score
+		}
+		return cands[a].ID < cands[b].ID
+	})
 
 	out := make([]Hit, 0, min(limit, len(cands)))
 	seenID := make(map[string]bool, len(docs))
@@ -320,9 +316,6 @@ func (ix *Index) writeDisk(fp string, vec []float64) {
 		return
 	}
 	buf := encodeEntry(vec)
-	if len(buf) > maxCacheEntryBytes {
-		return // cache only compact entries
-	}
 	if err := os.MkdirAll(ix.cacheDir, 0o700); err != nil {
 		return
 	}
