@@ -45,9 +45,6 @@ ten OpenCode workers started before that were interrupted with
 
 ### Notes
 
-- Leftover throwaway tests from workers, untracked, need the user to delete
-  (`rm` is denied for agents): `internal/library/zz_throwaway_test.go`,
-  `internal/search/zz_throwaway_test.go`.
 - Qwen pattern: on the Wi-Fi brief it twice ended its turn after ~25k tokens of
   reasoning with no tool call and no file written (`stop_reason: end_turn`). Added to
   `qwen-worker.md`: write with the edit tools as you go, do not draft files in reasoning.
