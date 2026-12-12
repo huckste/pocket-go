@@ -3,9 +3,9 @@ package pocket
 // BLE download slice (PLAN.md §1.4, M2): one U& exchange per invocation.
 // Frames are classified by characteristic path (never by payload content),
 // audio is assembled by internal/transfer, and the result is committed
-// atomically. A download writes exactly two protocol commands to the device:
-// session auth and the U&<date>&<name> request — no delete, no other
-// commands, no device state changes beyond that.
+// atomically. A download writes exactly three protocol commands to the device:
+// session auth, the APP&STE state query, and the U&<date>&<name> request —
+// no delete, no device state changes beyond that.
 
 import (
 	"context"
@@ -35,14 +35,15 @@ const (
 )
 
 // Download fetches one recording over BLE and publishes it atomically at
-// output. The device receives exactly two writes: session auth and the
-// U&<date>&<name> transfer request. The file commits only after the
-// device's explicit MCU&OFF end marker and an exact retained-byte count;
-// every failure path (including ctx cancellation) removes the .part file,
-// so partial data never lands under the final name and an existing output
-// is never replaced. Only the confirmed transfer window is counted: audio
-// arriving before the MCU&U&<size> announcement (e.g. live-recording audio
-// a busy device streams on A1) is discarded, not counted.
+// output. The device receives exactly three writes: session auth, the
+// APP&STE state query, and the U&<date>&<name> transfer request. The file
+// commits only after the device's explicit MCU&OFF end marker and an exact
+// retained-byte count; every failure path (including ctx cancellation)
+// removes the .part file, so partial data never lands under the final name
+// and an existing output is never replaced. Only the confirmed transfer
+// window is counted: audio arriving before the MCU&U&<size> announcement
+// (e.g. live-recording audio a busy device streams on A1) is discarded,
+// not counted.
 func Download(ctx context.Context, mac, date, name, output string) (transfer.Counts, error) {
 	if !isSafeID(date) {
 		return transfer.Counts{}, fmt.Errorf("unsafe recording date %q", date)
@@ -67,8 +68,12 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 	if err := authenticate(ctx, s, key); err != nil {
 		return transfer.Counts{}, err
 	}
-	if err := steGuard(ctx, s); err != nil {
+	state, err := queryState(ctx, s)
+	if err != nil {
 		return transfer.Counts{}, err
+	}
+	if state != 0 {
+		return transfer.Counts{}, fmt.Errorf("the recorder is %s (MCU&STE&%d); stop the recording before downloading", StateName(state), state)
 	}
 	// Audio must be subscribed before U&: without a subscriber the device
 	// ends any transfer at once (PLAN.md §1.4).
@@ -89,35 +94,6 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 		return transfer.Counts{}, err
 	}
 	return counts, nil
-}
-
-// steGuard checks the device state before the audio subscription is opened:
-// MCU&STE&0 means idle (PLAN.md §1.3). A recording device streams live audio
-// on A1 outside any transfer window, so a confirmed non-zero state fails the
-// download early. A missing answer within ReplyWindow is tolerated — firmware
-// without STE must not block downloads, and stale audio before the
-// announcement is discarded regardless.
-func steGuard(ctx context.Context, s *bluez.Session) error {
-	var state string
-	collect(ctx, s.Signals(), time.Now().Add(ReplyWindow),
-		func(f string) bool {
-			if v, ok := strings.CutPrefix(f, RspPrefix+"STE&"); ok && v != "" && allDigits(v) {
-				if state == "" {
-					state = v
-				} else if state != v {
-					state = "?" // conflicting states: treat as busy
-				}
-			}
-			return false // STE frames feed the guard, not an output list
-		},
-		func() bool { return state != "" })
-	if state == "" {
-		return nil
-	}
-	if state != "0" {
-		return fmt.Errorf("device is busy (MCU&STE&%s); stop the recording before downloading", state)
-	}
-	return nil
 }
 
 // exchangeDownload runs one U& exchange: request the recording, assemble the

@@ -100,7 +100,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 
 	// Pre-check: the state must be known and the action legal from it. An
 	// unknown state (no or conflicting MCU&STE answer) refuses every action.
-	pre, err := recQuerySTE(ctx, s)
+	pre, err := queryState(ctx, s)
 	if err != nil {
 		return 0, "", fmt.Errorf("cannot %s: %w", plan.name, err)
 	}
@@ -108,7 +108,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 		return 0, "", nil // already idle: no-op success, nothing is sent
 	}
 	if !plan.allows(pre) {
-		return 0, "", fmt.Errorf("cannot %s: the device is %s (MCU&STE&%d)", plan.name, recStateName(pre), pre)
+		return 0, "", fmt.Errorf("cannot %s: the device is %s (MCU&STE&%d)", plan.name, StateName(pre), pre)
 	}
 	if plan.usbOff {
 		usb, err := recQueryUSB(ctx, s)
@@ -126,7 +126,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 	writeErr := s.Write(AppPrefix + plan.cmd)
 	ack, name := recAckWindow(ctx, s, plan)
 
-	post, postErr := recQuerySTE(ctx, s)
+	post, postErr := queryState(ctx, s)
 	if postErr == nil && post == plan.expected {
 		return plan.expected, name, nil
 	}
@@ -142,7 +142,7 @@ func RecordingState(ctx context.Context, mac string) (int, error) {
 		return 0, err
 	}
 	defer s.Close()
-	return recQuerySTE(ctx, s)
+	return queryState(ctx, s)
 }
 
 // recOpen loads the session key, connects, and authenticates — the same
@@ -164,10 +164,10 @@ func recOpen(ctx context.Context, mac string) (*bluez.Session, error) {
 	return s, nil
 }
 
-// recQuerySTE reads the current device state with a single APP&STE query.
+// queryState reads the current device state with a single APP&STE query.
 // A missing or conflicting answer is an error: the state must be verified
 // before any action is allowed, and no state is inferred from silence.
-func recQuerySTE(ctx context.Context, s *bluez.Session) (int, error) {
+func queryState(ctx context.Context, s *bluez.Session) (int, error) {
 	if err := s.Write(AppPrefix + "STE"); err != nil {
 		return 0, fmt.Errorf("write APP&STE: %w", err)
 	}
@@ -281,7 +281,7 @@ func recUnverified(plan recPlan, writeErr error, ack bool, post int, queryErr er
 	if queryErr != nil {
 		facts = append(facts, "state verification failed: "+queryErr.Error())
 	} else {
-		facts = append(facts, fmt.Sprintf("device state is %s (MCU&STE&%d)", recStateName(post), post))
+		facts = append(facts, fmt.Sprintf("device state is %s (MCU&STE&%d)", StateName(post), post))
 	}
 	return fmt.Errorf("%s outcome unverified: the %s command was written exactly once and was not resent (%s); expected state %d — re-check the device state before acting again",
 		plan.name, plan.cmd, strings.Join(facts, "; "), plan.expected)
@@ -308,8 +308,9 @@ func recSTEState(f string) (int, bool) {
 	return n, true
 }
 
-// recStateName names the documented STE states for error messages.
-func recStateName(state int) string {
+// StateName names the documented recording states: 0 idle, 1 recording,
+// 2 paused. It backs both the package's error messages and the CLI output.
+func StateName(state int) string {
 	switch state {
 	case 0:
 		return "idle"

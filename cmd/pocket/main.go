@@ -14,6 +14,16 @@
 //	an existing output is never replaced, and a failed or cancelled download
 //	leaves no partial file under the final name.
 //
+//	delete <MAC> <date> <recording> — remove one recording, proven by a
+//	complete re-listing; success prints "deleted <date>/<recording>".
+//
+//	record <MAC> start|pause|resume|stop — control one recording; prints the
+//	verified resulting state (idle/recording/paused) and, for start, the
+//	new clip's name.
+//
+//	state <MAC> — print the recorder's current state
+//	(idle/recording/paused).
+//
 // Protocol findings and design notes: PLAN.md. The transport is internal/bluez;
 // the framing and completeness rules are internal/pocket.
 package main
@@ -54,8 +64,32 @@ func run(ctx context.Context, args []string) error {
 		}
 		printDownloadCounts(args[4], counts)
 		return nil
+	case len(args) == 4 && args[0] == "delete":
+		if err := pocket.Delete(ctx, args[1], args[2], args[3]); err != nil {
+			return err
+		}
+		fmt.Printf("deleted %s/%s\n", args[2], args[3])
+		return nil
+	case len(args) == 3 && args[0] == "record":
+		state, name, err := pocket.ControlRecording(ctx, args[1], args[2])
+		if err != nil {
+			return err
+		}
+		if name != "" {
+			fmt.Printf("%s: %s\n", pocket.StateName(state), name)
+		} else {
+			fmt.Println(pocket.StateName(state))
+		}
+		return nil
+	case len(args) == 2 && args[0] == "state":
+		state, err := pocket.RecordingState(ctx, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println(pocket.StateName(state))
+		return nil
 	}
-	return errors.New("usage: pocket list <recorder-mac>  |  pocket download <recorder-mac> <date> <recording> <output>  (example: pocket download F4:4C:26:09:7B:03 2026-12-12 20261212084335 clip.mp3)")
+	return errors.New("usage: pocket list <recorder-mac>  |  pocket download <recorder-mac> <date> <recording> <output>  |  pocket delete <recorder-mac> <date> <recording>  |  pocket record <recorder-mac> start|pause|resume|stop  |  pocket state <recorder-mac>  (example: pocket download F4:4C:26:09:7B:03 2026-12-12 20261212084335 clip.mp3)")
 }
 
 // printListings mirrors the Python reference's list output: one line per
