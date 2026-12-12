@@ -164,6 +164,22 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 			if !ok {
 				continue
 			}
+			if len(v) != len(queryVec) {
+				// A model tag can be updated after its chunks were cached.
+				fresh, err := ix.embed(ctx, []string{docPrefix + chunkTexts[i][j]})
+				if err != nil {
+					return nil, fmt.Errorf("refresh cached embedding: %w", err)
+				}
+				if err := validateVectors(fresh, 1); err != nil {
+					return nil, err
+				}
+				v = fresh[0]
+				if len(v) != len(queryVec) {
+					return nil, errors.New("query and document embedding dimensions differ")
+				}
+				ix.remember(fp, v)
+				ix.writeDisk(fp, v)
+			}
 			cands = append(cands, Hit{
 				ID:      docs[i].ID,
 				Excerpt: chunkTexts[i][j],
