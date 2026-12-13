@@ -61,7 +61,7 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 	if err != nil {
 		return 0, "", err
 	}
-	s, err := recOpen(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return 0, "", err
 	}
@@ -100,28 +100,12 @@ func ControlRecording(ctx context.Context, mac, action string) (int, string, err
 
 // RecordingState queries the recorder: 0 idle, 1 recording, 2 paused.
 func RecordingState(ctx context.Context, mac string) (int, error) {
-	s, err := recOpen(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return 0, err
 	}
 	defer s.Close()
 	return queryState(ctx, s)
-}
-
-func recOpen(ctx context.Context, mac string) (*bluez.Session, error) {
-	key, err := LoadSessionKey()
-	if err != nil {
-		return nil, err
-	}
-	s, err := bluez.Open(ctx, mac)
-	if err != nil {
-		return nil, err
-	}
-	if err := authenticate(ctx, s, key); err != nil {
-		s.Close()
-		return nil, err
-	}
-	return s, nil
 }
 
 func queryState(ctx context.Context, s *bluez.Session) (int, error) {

@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/huckstes/pocket-go/internal/bluez"
 )
 
 const delACKFrame = RspPrefix + "D"
@@ -19,18 +17,11 @@ func Delete(ctx context.Context, mac, date, recording string) error {
 	if !isSafeID(recording) {
 		return fmt.Errorf("unsafe recording name %q", recording)
 	}
-	key, err := LoadSessionKey()
-	if err != nil {
-		return err
-	}
-	s, err := bluez.Open(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if err := authenticate(ctx, s, key); err != nil {
-		return err
-	}
 	before, err := exchangeFiles(ctx, s, date)
 	if err != nil {
 		return fmt.Errorf("delete %s/%s: %w", date, recording, err)

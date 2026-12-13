@@ -33,18 +33,11 @@ func Download(ctx context.Context, mac, date, name, output string) (transfer.Cou
 	if _, err := os.Lstat(output); err == nil {
 		return transfer.Counts{}, fmt.Errorf("output %s already exists; refusing to clobber", output)
 	}
-	key, err := LoadSessionKey()
-	if err != nil {
-		return transfer.Counts{}, err
-	}
-	s, err := bluez.Open(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return transfer.Counts{}, err
 	}
 	defer s.Close()
-	if err := authenticate(ctx, s, key); err != nil {
-		return transfer.Counts{}, err
-	}
 	state, err := queryState(ctx, s)
 	if err != nil {
 		return transfer.Counts{}, err

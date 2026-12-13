@@ -671,6 +671,24 @@ MCU&BAT&71 (2 BAT replies in 5s)
   `~/.local/share/applications/pocket-go.desktop`. The launcher opens Ghostty
   with `pocket app`.
 
+### 2026-12-13 — Startup latency and mobile handoff
+
+- Authentication used to wait out the entire five-second reply window after
+  receiving `SK&OK`. It now returns on the first auth reply; later exchanges
+  ignore duplicate `SK` frames. A private BlueZ fixture listing went from
+  6.6 s to 1.6 s. Real startup can still take longer while BlueZ discovers
+  the recorder and resolves GATT services.
+- The app shows elapsed time and the current stage while connecting,
+  downloading, transcribing on CPU, or summarizing. In the first transcript
+  run, a clip that isn't already local is downloaded over BLE before WhisperX.
+- Proposed phone milestone: reuse the already-enrolled recorder key through
+  a one-time, user-approved local import, stored in the phone's secure
+  storage. Discover the recorder through the phone's BLE APIs and release
+  the link after each operation. Verify desktop → phone → desktop with no
+  reset by listing and downloading the same fixture; compare audio bytes.
+  One credential across both clients is distinct from simultaneous BLE links
+  or sharing the downloaded library. No mobile behavior has been verified.
+
 ## 6. Source map (Python → Go)
 
 | Python | Go package | Piece covered |

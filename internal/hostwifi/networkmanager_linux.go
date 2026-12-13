@@ -134,8 +134,7 @@ func Join(ctx context.Context, iface, ssid, password string) (*Connection, error
 	c.active = active
 
 	if err := c.waitHotspotAddress(ctx); err != nil {
-		_ = c.teardown(context.Background())
-		return nil, err
+		return nil, errors.Join(err, c.Close())
 	}
 	return c, nil
 }

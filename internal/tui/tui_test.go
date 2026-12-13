@@ -544,6 +544,42 @@ func TestLongInventoryScrolls(t *testing.T) {
 	}
 }
 
+func TestViewerEndShowsLastFullPage(t *testing.T) {
+	h := newHarness(t, Actions{})
+	h.m.Update(tea.WindowSizeMsg{Width: 80, Height: 10})
+	h.m.openViewer("transcript", strings.Repeat("earlier line\n", 30)+"last line")
+	h.key(t, tea.KeyPressMsg{Code: tea.KeyEnd})
+	h.key(t, keyDown)
+	if view := viewText(t, h); !strings.Contains(view, "last line") || strings.Count(view, "earlier line") != 5 {
+		t.Fatalf("want the last six lines:\n%s", view)
+	}
+	h.m.Update(tea.WindowSizeMsg{Width: 80, Height: 12})
+	if view := viewText(t, h); !strings.Contains(view, "last line") || strings.Count(view, "earlier line") != 7 {
+		t.Fatalf("want the last eight lines after resizing:\n%s", view)
+	}
+}
+
+func TestTranscriptShowsStageAndClearsItWhenDone(t *testing.T) {
+	actions := offlineActions()
+	actions.LoadLocal = func(context.Context) ([]Clip, error) { return []Clip{clipA()}, nil }
+	actions.Transcript = func(ctx context.Context, _ Clip) (string, error) {
+		ReportProgress(ctx, "running WhisperX")
+		return "finished transcript", nil
+	}
+	h := newHarness(t, actions)
+	h.start(t)
+	h.pump(t, 2)
+	h.key(t, keyEnter)
+	h.pump(t, 1)
+	if view := viewText(t, h); !strings.Contains(view, "running WhisperX") || !strings.Contains(view, "esc cancels") {
+		t.Fatalf("missing progress: %s", view)
+	}
+	h.pump(t, 1)
+	if view := viewText(t, h); !strings.Contains(view, "finished transcript") || strings.Contains(view, "running WhisperX") {
+		t.Fatalf("stale progress after transcript opened: %s", view)
+	}
+}
+
 func TestPlainTextStripsUntrustedText(t *testing.T) {
 	// Escape sequences, OSC clipboard/title/hyperlink payloads, NUL, CR and
 	// tabs must not survive; newlines must.

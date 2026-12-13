@@ -116,6 +116,7 @@ func (a *app) refresh(ctx context.Context) (tui.Snapshot, error) {
 	if err != nil {
 		return result, err
 	}
+	tui.ReportProgress(ctx, "connecting over Bluetooth and reading recordings")
 	snap, err := pocket.Inspect(ctx, mac)
 	if err != nil {
 		return result, err
@@ -165,8 +166,10 @@ func (a *app) download(ctx context.Context, clip tui.Clip, wifi bool) error {
 		return fmt.Errorf("create library directory: %w", err)
 	}
 	if wifi {
+		tui.ReportProgress(ctx, "downloading audio via recorder Wi-Fi")
 		_, err = pocket.DownloadWiFi(ctx, mac, clip.Date, clip.Name, path, a.iface)
 	} else {
+		tui.ReportProgress(ctx, "downloading audio via Bluetooth")
 		_, err = pocket.Download(ctx, mac, clip.Date, clip.Name, path)
 	}
 	return err
@@ -185,6 +188,7 @@ func (a *app) transcript(ctx context.Context, clip tui.Clip) (string, error) {
 	if err := a.download(ctx, clip, false); err != nil {
 		return "", err
 	}
+	tui.ReportProgress(ctx, "running WhisperX on CPU: speech and speaker labels")
 	return a.lib.Transcribe(ctx, id)
 }
 
@@ -205,6 +209,7 @@ func (a *app) summarize(ctx context.Context, clip tui.Clip) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	tui.ReportProgress(ctx, "generating summary with local Ollama")
 	summary, err := a.ai.Summarize(ctx, transcript)
 	if err != nil {
 		return "", err

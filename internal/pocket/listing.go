@@ -130,14 +130,15 @@ func (p *dirParser) result() ([]string, error) {
 }
 
 type fileListParser struct {
-	order     []string       // distinct date+name keys, first-seen order
-	durations map[string]int // key -> duration seconds
-	announced int            // -1 until a well-formed LIST&<count> arrives
+	date      string
+	order     []string
+	durations map[string]int
+	announced int
 	reject    string
 }
 
-func newFileListParser() *fileListParser {
-	return &fileListParser{durations: map[string]int{}, announced: -1}
+func newFileListParser(date string) *fileListParser {
+	return &fileListParser{date: date, durations: map[string]int{}, announced: -1}
 }
 
 func (p *fileListParser) keep(f string) bool {
@@ -164,12 +165,15 @@ func (p *fileListParser) keep(f string) bool {
 			return true
 		}
 		date, name := parts[2], parts[3]
-		key := date + "\x00" + name
+		if date != p.date {
+			p.reject = "file row belongs to a different date"
+			return true
+		}
 		duration := 0
 		if allDigits(parts[4]) {
 			duration, _ = strconv.Atoi(parts[4])
 		}
-		if prev, ok := p.durations[key]; ok {
+		if prev, ok := p.durations[name]; ok {
 			if prev != duration {
 				if p.reject == "" {
 					p.reject = "conflicting file rows (same date+name, different duration)"
@@ -177,8 +181,8 @@ func (p *fileListParser) keep(f string) bool {
 			}
 			return true
 		}
-		p.durations[key] = duration
-		p.order = append(p.order, key)
+		p.durations[name] = duration
+		p.order = append(p.order, name)
 		return true
 	}
 	return false
@@ -208,12 +212,11 @@ func (p *fileListParser) result() ([]Recording, error) {
 		return nil, fmt.Errorf("announced %d file(s), received %d distinct row(s)", p.announced, len(p.order))
 	}
 	out := make([]Recording, 0, len(p.order))
-	for _, key := range p.order {
-		date, name, _ := strings.Cut(key, "\x00")
-		if !isSafeID(date) || !isSafeID(name) {
+	for _, name := range p.order {
+		if !isSafeID(p.date) || !isSafeID(name) {
 			continue // counted towards completeness, withheld from output
 		}
-		out = append(out, Recording{Date: date, Timestamp: name, DurationS: p.durations[key]})
+		out = append(out, Recording{Date: p.date, Timestamp: name, DurationS: p.durations[name]})
 	}
 	return out, nil
 }

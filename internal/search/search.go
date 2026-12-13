@@ -1,20 +1,4 @@
-// Package search ranks recording transcripts against a natural-language query
-// by semantic similarity.
-//
-// Each Document's text is split into bounded, overlapping windows of a few
-// hundred words, so a long transcript is covered end to end instead of being
-// silently truncated. Windows are embedded through the caller-supplied Embed
-// function (the only place transcript text leaves this package), scored by
-// cosine similarity against the query, and reduced to one best excerpt per
-// recording (Document.ID), highest score first with ties broken by ID.
-//
-// Chunk embeddings are cached in memory and privately on disk under cacheDir,
-// content-addressed by model and chunk fingerprint: identical
-// chunks embed once, changed transcript text or a changed model simply produces
-// new keys (old entries become unreachable, never wrongly reused), and a corrupt
-// cache file is removed and its embedding recomputed. The package performs no
-// network, device, or model actions of its own, and never puts transcript text
-// in errors.
+// Package search ranks transcripts by their best matching excerpt.
 package search
 
 import (
@@ -33,36 +17,26 @@ import (
 	"sync"
 )
 
-// Document is one recording to search over. ID identifies the recording: every
-// chunk of one ID competes for a single best hit. Text is the full transcript.
+// Document contains a recording ID and its transcript.
 type Document struct {
 	ID, Text string
 }
 
-// Hit is one ranked result: the ID of the recording whose best chunk matched,
-// the text of that chunk, and its cosine similarity to the query in [-1, 1].
+// Hit is the best matching excerpt for a recording, with cosine similarity in [-1, 1].
 type Hit struct {
 	ID, Excerpt string
 	Score       float64
 }
 
-// Embed computes one embedding per input text, in order. The caller supplies
-// it (for example an Ollama /api/embed client); this package never performs
-// the network or model action itself.
+// Embed computes one vector per input, in the same order.
 type Embed func(ctx context.Context, texts []string) ([][]float64, error)
 
 const (
-	// chunkWords bounds each embedded chunk to a few hundred words, so long
-	// transcripts are chunked end to end instead of truncated.
-	chunkWords = 300
-
-	// chunkOverlap words are shared by consecutive chunks, so a phrase that
-	// spans a chunk boundary still matches some chunk whole.
-	chunkOverlap = 50
+	chunkWords   = 300
+	chunkOverlap = 50 // Keep phrases that span a chunk boundary.
 )
 
-// Index is a single-model search index. It is safe for concurrent use; each
-// Index keeps its own memory cache and disk cache directory.
+// Index caches embeddings for one model and is safe for concurrent use.
 type Index struct {
 	cacheDir string
 	model    string
@@ -72,11 +46,7 @@ type Index struct {
 	mem map[string][]float64
 }
 
-// New returns an Index that embeds through embed, keys its caches by model and
-// chunk fingerprint, and persists chunk embeddings under cacheDir (created 0700
-// on first write; entries are private 0600 files written atomically via temp
-// file + rename). An empty cacheDir disables the disk cache, leaving the
-// in-memory cache only.
+// New creates an index. An empty cacheDir keeps its cache in memory only.
 func New(cacheDir, model string, embed Embed) *Index {
 	return &Index{
 		cacheDir: cacheDir,
@@ -86,11 +56,7 @@ func New(cacheDir, model string, embed Embed) *Index {
 	}
 }
 
-// Search embeds the query and every document chunk that is not already cached,
-// ranks chunks by cosine similarity, and returns at most limit hits: the best
-// chunk of each distinct Document.ID, highest score first. Equal scores are
-// ordered by ID. limit <= 0 returns no hits; an empty or whitespace-only
-// query is an error. Transcript text never appears in errors.
+// Search returns up to limit hits, one per recording. Ties are ordered by ID.
 func (ix *Index) Search(ctx context.Context, query string, docs []Document, limit int) ([]Hit, error) {
 	if ix == nil || ix.embed == nil {
 		return nil, errors.New("search: no embed function")
@@ -106,42 +72,31 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 		return nil, err
 	}
 	if len(docs) == 0 {
-		return nil, nil // nothing to compare against; don't spend an embed call
+		return nil, nil
 	}
 
 	docPrefix, queryPrefix := prefixesFor(ix.model)
 
-	// Chunk every transcript end to end and fingerprint each chunk, so
-	// identical chunks (including repeats across documents) embed once.
-	chunkTexts := make([][]string, len(docs))
-	fingerprints := make([][]string, len(docs))
-	var missFPs, missTexts []string
+	type chunk struct{ id, text, fingerprint string }
+	var chunks []chunk
+	var misses []string
+	inputs := []string{queryPrefix + query}
 	seenFP := make(map[string]bool)
-	for i, d := range docs {
-		chunkTexts[i] = chunkWordsOf(d.Text)
-		fingerprints[i] = make([]string, len(chunkTexts[i]))
-		for j, c := range chunkTexts[i] {
-			fp := fingerprint(ix.model, c)
-			fingerprints[i][j] = fp
+	for _, doc := range docs {
+		for _, text := range chunkWordsOf(doc.Text) {
+			fp := fingerprint(ix.model, text)
+			chunks = append(chunks, chunk{id: doc.ID, text: text, fingerprint: fp})
 			if seenFP[fp] {
 				continue
 			}
-			if _, ok := ix.lookup(fp); ok {
-				continue // memory or disk cache hit (disk hits are promoted)
-			}
 			seenFP[fp] = true
-			missFPs = append(missFPs, fp)
-			missTexts = append(missTexts, c)
+			if _, ok := ix.lookup(fp); !ok {
+				misses = append(misses, fp)
+				inputs = append(inputs, docPrefix+text)
+			}
 		}
 	}
 
-	// One embed call for the query plus every uncached chunk, in fixed order:
-	// texts[0] is the query, texts[1+i] corresponds to missFPs[i].
-	inputs := make([]string, 0, len(missTexts)+1)
-	inputs = append(inputs, queryPrefix+query)
-	for _, c := range missTexts {
-		inputs = append(inputs, docPrefix+c)
-	}
 	vecs, err := ix.embed(ctx, inputs)
 	if err != nil {
 		return nil, fmt.Errorf("embed: %w", err)
@@ -150,42 +105,31 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 		return nil, err
 	}
 	queryVec := vecs[0]
-	for i, fp := range missFPs {
+	for i, fp := range misses {
 		ix.remember(fp, vecs[1+i])
-		ix.writeDisk(fp, vecs[1+i]) // best-effort; search never depends on it
+		ix.writeDisk(fp, vecs[1+i])
 	}
 
-	// Score every chunk, then rank: highest score first, equal scores by ID,
-	// and the first hit per ID is that recording's best chunk.
 	cands := make([]Hit, 0, len(docs))
-	for i := range docs {
-		for j, fp := range fingerprints[i] {
-			v, ok := ix.memGet(fp) // invariant: every fp is cached by now
-			if !ok {
-				continue
+	for _, part := range chunks {
+		v, _ := ix.memGet(part.fingerprint)
+		if len(v) != len(queryVec) {
+			// A model tag can be updated after its chunks were cached.
+			fresh, err := ix.embed(ctx, []string{docPrefix + part.text})
+			if err != nil {
+				return nil, fmt.Errorf("refresh cached embedding: %w", err)
 			}
+			if err := validateVectors(fresh, 1); err != nil {
+				return nil, err
+			}
+			v = fresh[0]
 			if len(v) != len(queryVec) {
-				// A model tag can be updated after its chunks were cached.
-				fresh, err := ix.embed(ctx, []string{docPrefix + chunkTexts[i][j]})
-				if err != nil {
-					return nil, fmt.Errorf("refresh cached embedding: %w", err)
-				}
-				if err := validateVectors(fresh, 1); err != nil {
-					return nil, err
-				}
-				v = fresh[0]
-				if len(v) != len(queryVec) {
-					return nil, errors.New("query and document embedding dimensions differ")
-				}
-				ix.remember(fp, v)
-				ix.writeDisk(fp, v)
+				return nil, errors.New("query and document embedding dimensions differ")
 			}
-			cands = append(cands, Hit{
-				ID:      docs[i].ID,
-				Excerpt: chunkTexts[i][j],
-				Score:   cosine(queryVec, v),
-			})
+			ix.remember(part.fingerprint, v)
+			ix.writeDisk(part.fingerprint, v)
 		}
+		cands = append(cands, Hit{ID: part.id, Excerpt: part.text, Score: cosine(queryVec, v)})
 	}
 	sort.SliceStable(cands, func(a, b int) bool {
 		if cands[a].Score != cands[b].Score {
@@ -209,10 +153,7 @@ func (ix *Index) Search(ctx context.Context, query string, docs []Document, limi
 	return out, nil
 }
 
-// prefixesFor returns the input prefixes the embedding model expects. Ollama's
-// nomic-embed-text requires "search_document: " on indexed text and
-// "search_query: " on the query; other models get none. The check tolerates
-// tags ("nomic-embed-text:latest").
+// Nomic uses different task prefixes for queries and indexed text.
 func prefixesFor(model string) (docPrefix, queryPrefix string) {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "nomic-embed-text") {
 		return "search_document: ", "search_query: "
@@ -220,9 +161,6 @@ func prefixesFor(model string) (docPrefix, queryPrefix string) {
 	return "", ""
 }
 
-// chunkWordsOf splits text into overlapping windows of at most chunkWords
-// whitespace-separated words, covering the transcript end to end: consecutive
-// chunks share chunkOverlap words and the last chunk ends with the final word.
 func chunkWordsOf(text string) []string {
 	words := strings.Fields(text)
 	if len(words) == 0 {
@@ -243,9 +181,6 @@ func chunkWordsOf(text string) []string {
 	return out
 }
 
-// fingerprint keys a cache entry by model and chunk text: identical chunks of
-// one model share an entry, and changing either side yields a new key, so stale
-// data is invalidated rather than reused.
 func fingerprint(model, text string) string {
 	h := sha256.New()
 	h.Write([]byte(model))
@@ -254,9 +189,6 @@ func fingerprint(model, text string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// validateVectors checks the embed function's answer: one finite vector per
-// text, all of equal dimension. A bad answer is rejected before it can reach
-// the caches or the ranking.
 func validateVectors(vecs [][]float64, want int) error {
 	if len(vecs) != want {
 		return fmt.Errorf("embed returned %d vectors for %d texts", len(vecs), want)

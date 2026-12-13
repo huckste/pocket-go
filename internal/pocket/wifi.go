@@ -46,19 +46,12 @@ func DownloadWiFi(ctx context.Context, mac, date, name, output, iface string) (i
 	if _, err := os.Lstat(output); err == nil {
 		return 0, fmt.Errorf("output %s already exists; refusing to clobber", output)
 	}
-	key, err := LoadSessionKey()
-	if err != nil {
-		return 0, err
-	}
-	s, err := bluez.Open(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return 0, err
 	}
 	defer s.Close()
 
-	if err := authenticate(ctx, s, key); err != nil {
-		return 0, err
-	}
 	state, err := queryState(ctx, s)
 	if err != nil {
 		return 0, err

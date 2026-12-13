@@ -1,7 +1,4 @@
-// Package library is the on-disk layout for recordings: one directory per
-// date under root, holding <name>.mp3 audio, <name>.txt transcript and
-// <name>.summary.md summary. Transcribe shells out to the configured
-// WhisperX executable (no shell) only when no usable transcript exists yet.
+// Package library stores recordings and their local transcripts and summaries.
 package library
 
 import (
@@ -21,27 +18,24 @@ type ID struct {
 	Date, Name string
 }
 
-// Entry is one recording found on disk. The booleans report which of the
-// three files (audio, transcript, summary) actually exist and are non-empty.
+// Entry reports which nonempty files exist for a recording.
 type Entry struct {
 	ID                         ID
 	Audio, Transcript, Summary bool
 }
 
-// Library reads and writes the recording library rooted at root.
+// Library stores files under date directories named by the recorder.
 type Library struct {
 	root     string
 	whisperX string
 }
 
-// New returns a Library storing recordings under root and transcribing with
-// the whisperX executable.
+// New configures a library at root using the given WhisperX executable.
 func New(root, whisperX string) *Library {
 	return &Library{root: root, whisperX: whisperX}
 }
 
-// AudioPath returns the path of the audio file for id. It validates id but
-// does not touch the disk: the file may not exist yet.
+// AudioPath returns the validated destination for a recording's MP3.
 func (l *Library) AudioPath(id ID) (string, error) {
 	if err := validID(id); err != nil {
 		return "", err
@@ -49,9 +43,7 @@ func (l *Library) AudioPath(id ID) (string, error) {
 	return filepath.Join(l.root, id.Date, id.Name+".mp3"), nil
 }
 
-// Entries lists every recording on disk, sorted by Date then Name. A missing
-// root yields an empty list, not an error. Names failing validName, symlinks,
-// empty files, and files that are not .mp3/.txt/.summary.md are skipped.
+// Entries lists recordings by date and name. A missing library is empty.
 func (l *Library) Entries() ([]Entry, error) {
 	dirs, err := os.ReadDir(l.root)
 	if err != nil {
@@ -75,7 +67,6 @@ func (l *Library) Entries() ([]Entry, error) {
 			return nil, fmt.Errorf("library: read %s: %w", dateDir, err)
 		}
 		for _, f := range files {
-			// IsRegular also skips symlinks and the whisperx temp dirs.
 			if !f.Type().IsRegular() {
 				continue
 			}
@@ -89,7 +80,7 @@ func (l *Library) Entries() ([]Entry, error) {
 			case strings.HasSuffix(base, ".summary.md"):
 				name, ext = strings.TrimSuffix(base, ".summary.md"), ".summary.md"
 			default:
-				continue // not one of the three library file kinds
+				continue
 			}
 			if !validName(name) {
 				continue
@@ -99,7 +90,7 @@ func (l *Library) Entries() ([]Entry, error) {
 				return nil, fmt.Errorf("library: stat %s: %w", filepath.Join(dateDir, base), err)
 			}
 			if info.Size() == 0 {
-				continue // empty files carry no content
+				continue
 			}
 			id := ID{Date: d.Name(), Name: name}
 			e, ok := byID[id]
@@ -131,14 +122,12 @@ func (l *Library) Entries() ([]Entry, error) {
 	return out, nil
 }
 
-// ReadTranscript returns the transcript text for id. A missing transcript
-// reports an error matching os.ErrNotExist via errors.Is.
+// ReadTranscript returns the saved UTF-8 transcript.
 func (l *Library) ReadTranscript(id ID) (string, error) {
 	return l.read(id, ".txt")
 }
 
-// ReadSummary returns the summary text for id. A missing summary reports an
-// error matching os.ErrNotExist via errors.Is.
+// ReadSummary returns the saved UTF-8 summary.
 func (l *Library) ReadSummary(id ID) (string, error) {
 	return l.read(id, ".summary.md")
 }
@@ -173,9 +162,7 @@ func (l *Library) read(id ID, ext string) (string, error) {
 	return string(data), nil
 }
 
-// SaveSummary writes the summary atomically: a temp file in the date
-// directory, then a rename over <name>.summary.md. The date directory is
-// created if needed.
+// SaveSummary atomically publishes a summary in the recording's directory.
 func (l *Library) SaveSummary(id ID, text string) error {
 	if err := validID(id); err != nil {
 		return err
@@ -189,32 +176,25 @@ func (l *Library) SaveSummary(id ID, text string) error {
 		return fmt.Errorf("library: create temp summary: %w", err)
 	}
 	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	defer tmp.Close()
 	if _, err := tmp.WriteString(text); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
 		return fmt.Errorf("library: write summary: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
 		return fmt.Errorf("library: sync summary: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
 		return fmt.Errorf("library: close summary: %w", err)
 	}
 	final := filepath.Join(dir, id.Name+".summary.md")
 	if err := os.Rename(tmpName, final); err != nil {
-		os.Remove(tmpName)
 		return fmt.Errorf("library: commit summary: %w", err)
 	}
 	return nil
 }
 
-// Transcribe returns the transcript for id. A non-empty transcript already on
-// disk is returned as-is, without running anything. Otherwise it runs the
-// configured WhisperX executable directly (no shell) on the audio, moves the
-// generated <name>.txt into place atomically, and returns its text.
+// Transcribe reuses cached text or runs WhisperX and publishes the result atomically.
 func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 	if err := validID(id); err != nil {
 		return "", err
@@ -237,7 +217,7 @@ func (l *Library) Transcribe(ctx context.Context, id ID) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("library: create temp dir: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmp) }() // every path, success or failure
+	defer os.RemoveAll(tmp)
 
 	cmd := exec.CommandContext(ctx, l.whisperX,
 		filepath.Join(dir, id.Name+".mp3"),

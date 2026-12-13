@@ -54,6 +54,15 @@ type Actions struct {
 	Delete     func(context.Context, Clip) error
 }
 
+type progressKey struct{}
+
+// ReportProgress updates the active operation's status from an action callback.
+func ReportProgress(ctx context.Context, stage string) {
+	if report, ok := ctx.Value(progressKey{}).(func(string)); ok {
+		report(stage)
+	}
+}
+
 // Run starts the TUI and blocks until it quits. Cancelling ctx shuts the UI
 // down from the outside. On any shutdown Run cancels a running operation and
 // waits for it to return, so device cleanup completes before Run returns.

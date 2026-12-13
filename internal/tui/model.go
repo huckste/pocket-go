@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -56,6 +57,18 @@ type runningOp struct {
 	desc      string
 	cancel    context.CancelFunc
 	cancelled bool
+	started   time.Time
+}
+
+type opProgressMsg struct {
+	op    *runningOp
+	stage string
+}
+
+type clockMsg struct{}
+
+func tickClock() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return clockMsg{} })
 }
 
 type statusKind int
@@ -136,7 +149,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			clips, err := m.actions.LoadLocal(ctx)
 			return opDoneMsg{kind: opLoad, clips: clips, err: err}
 		})
-		return m, nil
+		return m, tickClock()
+	case clockMsg:
+		return m, tickClock()
+	case opProgressMsg:
+		if m.op == msg.op && !m.op.cancelled {
+			m.op.desc = plainLine(msg.stage)
+			m.setStatus(statusBusy, m.op.desc)
+		}
 	case opDoneMsg:
 		return m.applyOpDone(msg)
 	}
@@ -150,11 +170,17 @@ func (m *model) beginOp(kind opKind, desc string, fn func(context.Context) opDon
 		return false
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	m.op = &runningOp{kind: kind, desc: desc, cancel: cancel}
-	m.setStatus(statusBusy, desc+"  (esc cancels)")
+	op := &runningOp{kind: kind, desc: desc, cancel: cancel, started: time.Now()}
+	m.op = op
+	m.setStatus(statusBusy, desc)
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		ctx := context.WithValue(ctx, progressKey{}, func(stage string) {
+			if m.send != nil {
+				m.send(opProgressMsg{op: op, stage: stage})
+			}
+		})
 		msg := fn(ctx)
 		switch kind {
 		case opDownload, opTranscript, opSummarize:
@@ -181,7 +207,7 @@ func (m *model) cancelOp() {
 // noteBusy tells the user why an action did not start.
 func (m *model) noteBusy() {
 	if m.op != nil && !m.op.cancelled {
-		m.setStatus(statusBusy, m.op.desc+" still running  (esc cancels)")
+		m.setStatus(statusBusy, m.op.desc+" still running")
 	}
 }
 
@@ -248,10 +274,12 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 	case opTranscript:
 		m.setClipFlag(msg.clip, func(c *Clip) { c.Transcript = true })
 		m.openViewer("transcript — "+clipLabel(msg.clip), msg.text)
+		m.setStatus(statusNone, "")
 
 	case opSummarize:
 		m.setClipFlag(msg.clip, func(c *Clip) { c.Summary = true })
 		m.openViewer("summary — "+clipLabel(msg.clip), msg.text)
+		m.setStatus(statusNone, "")
 
 	case opSearch:
 		m.hits = sanitizeHits(msg.hits)
@@ -295,7 +323,7 @@ func recordDoneMsg(action string) string {
 
 // refresh starts the device refresh operation, or notes the busy state.
 func (m *model) refresh() {
-	if !m.beginOp(opRefresh, "refreshing recorder", func(ctx context.Context) opDoneMsg {
+	if !m.beginOp(opRefresh, "refreshing local and recorder listings", func(ctx context.Context) opDoneMsg {
 		snap, err := m.actions.Refresh(ctx)
 		return opDoneMsg{kind: opRefresh, snap: snap, err: err}
 	}) {
@@ -401,8 +429,6 @@ func (m *model) browseKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 func (m *model) overlayKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch m.mode {
-	case modeSearchInput:
-		return m.searchInputKey(k)
 	case modeSearchResults:
 		return m.searchResultsKey(k)
 	case modeViewer:
@@ -469,21 +495,17 @@ func (m *model) searchResultsKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m *model) viewerKey(k tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case k.Code == tea.KeyUp || k.String() == "k":
-		if m.viewTop > 0 {
-			m.viewTop--
-		}
+		m.viewTop = max(0, m.viewTop-1)
 	case k.Code == tea.KeyDown || k.String() == "j":
-		if m.viewTop < len(m.viewLines)-1 {
-			m.viewTop++
-		}
+		m.viewTop = min(m.viewBottom(), m.viewTop+1)
 	case k.Code == tea.KeyPgUp:
 		m.viewTop = max(0, m.viewTop-m.pageSize())
 	case k.Code == tea.KeyPgDown:
-		m.viewTop = min(max(0, len(m.viewLines)-1), m.viewTop+m.pageSize())
+		m.viewTop = min(m.viewBottom(), m.viewTop+m.pageSize())
 	case k.Code == tea.KeyHome:
 		m.viewTop = 0
 	case k.Code == tea.KeyEnd:
-		m.viewTop = max(0, len(m.viewLines)-1)
+		m.viewTop = m.viewBottom()
 	}
 	return m, nil
 }
@@ -547,7 +569,6 @@ func (m *model) ensureListVisible() {
 func (m *model) clampCursor() {
 	m.cursor = clamp(m.cursor, 0, max(0, len(m.clips)-1))
 	m.ensureListVisible()
-	m.viewTop = clamp(m.viewTop, 0, max(0, len(m.viewLines)-1))
 }
 
 func clamp(v, lo, hi int) int {
@@ -557,6 +578,10 @@ func clamp(v, lo, hi int) int {
 func (m *model) pageSize() int {
 	legendRows := strings.Count(m.legend(max(1, m.width)), "\n") + 1
 	return max(1, m.height-3-legendRows)
+}
+
+func (m *model) viewBottom() int {
+	return max(0, len(m.viewLines)-m.pageSize())
 }
 
 // selected returns the clip under the cursor.
@@ -577,7 +602,7 @@ func (m *model) openTranscript() (tea.Model, tea.Cmd) {
 }
 
 func (m *model) openTranscriptOf(clip Clip) (tea.Model, tea.Cmd) {
-	if !m.beginOp(opTranscript, "transcribing "+clipLabel(clip), func(ctx context.Context) opDoneMsg {
+	if !m.beginOp(opTranscript, "checking for a saved transcript", func(ctx context.Context) opDoneMsg {
 		text, err := m.actions.Transcript(ctx, clip)
 		return opDoneMsg{kind: opTranscript, clip: clip, text: text, err: err}
 	}) {
@@ -721,7 +746,7 @@ func (m *model) rewrap() {
 		return
 	}
 	m.viewLines = wrapText(m.viewText, max(1, m.width))
-	m.viewTop = clamp(m.viewTop, 0, max(0, len(m.viewLines)-1))
+	m.viewTop = clamp(m.viewTop, 0, m.viewBottom())
 }
 
 // recompute rebuilds the merged clip list from the local inventory and the

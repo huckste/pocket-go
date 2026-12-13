@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	lipgloss "charm.land/lipgloss/v2"
@@ -218,7 +219,11 @@ func (m *model) renderStatus(w int) string {
 func (m *model) styledStatus() string {
 	switch m.statusKind {
 	case statusBusy:
-		return dimStyle.Render(m.status)
+		if m.op != nil {
+			elapsed := time.Since(m.op.started).Truncate(time.Second)
+			return accentStyle.Render(fmt.Sprintf("%s · %s · esc cancels", elapsed, m.status))
+		}
+		return accentStyle.Render(m.status)
 	case statusOK:
 		return okStyle.Render(m.status)
 	case statusWarn:

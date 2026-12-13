@@ -69,6 +69,22 @@ func LoadSessionKey() (string, error) {
 	return key, nil
 }
 
+func openAuthenticated(ctx context.Context, mac string) (*bluez.Session, error) {
+	key, err := LoadSessionKey()
+	if err != nil {
+		return nil, err
+	}
+	s, err := bluez.Open(ctx, mac)
+	if err != nil {
+		return nil, err
+	}
+	if err := authenticate(ctx, s, key); err != nil {
+		s.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
 func splitMessages(text string) []string {
 	text = strings.ReplaceAll(text, "\x00", "")
 	text = strings.TrimSpace(text)
@@ -149,21 +165,30 @@ func authenticate(ctx context.Context, s *bluez.Session, key string) error {
 	if err := s.Write(AppPrefix + "SK&" + key); err != nil {
 		return errors.New("auth write failed (underlying D-Bus error suppressed)")
 	}
-	frames := collect(ctx, s.Signals(), time.Now().Add(ReplyWindow), isAuthFrame, nil)
-	if len(frames) == 0 {
-		return fmt.Errorf("no auth reply within %s — the device may have dropped the link (drop-after-first-key) or is not accepting this key", ReplyWindow)
+	timer := time.NewTimer(ReplyWindow)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return fmt.Errorf("no auth reply within %s — the device may have dropped the link (drop-after-first-key) or is not accepting this key", ReplyWindow)
+		case sig, ok := <-s.Signals():
+			if !ok {
+				return errors.New("BlueZ closed the notification channel during authentication")
+			}
+			for _, frame := range splitMessages(bluez.NotificationText(sig)) {
+				// Later commands ignore duplicate SK replies.
+				switch frame {
+				case RspPrefix + "SK&OK":
+					return ctx.Err()
+				case RspPrefix + "SK&ERR":
+					return errors.New("device refused the session key (MCU&SK&ERR): it already holds a different key; a hardware reset is required before re-pairing")
+				}
+			}
+		}
 	}
-	if isAuthERR(frames[0]) {
-		return errors.New("device refused the session key (MCU&SK&ERR): it already holds a different key; a hardware reset is required before re-pairing")
-	}
-	return nil
 }
-
-func isAuthFrame(f string) bool {
-	return f == RspPrefix+"SK&OK" || f == RspPrefix+"SK&ERR"
-}
-
-func isAuthERR(f string) bool { return f == RspPrefix+"SK&ERR" }
 
 func isBATFrame(f string) bool {
 	return f == RspPrefix+"BAT" || strings.HasPrefix(f, RspPrefix+"BAT&")
@@ -192,18 +217,11 @@ func validatedBattery(frames []string) (int, bool) {
 
 // Battery returns the percentage and the number of BAT replies.
 func Battery(ctx context.Context, mac string) (pct, replies int, err error) {
-	key, err := LoadSessionKey()
-	if err != nil {
-		return 0, 0, err
-	}
-	s, err := bluez.Open(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer s.Close()
-	if err := authenticate(ctx, s, key); err != nil {
-		return 0, 0, err
-	}
 	if err := s.Write(AppPrefix + "BAT"); err != nil {
 		return 0, 0, fmt.Errorf("battery write failed: %w", err)
 	}
@@ -217,18 +235,11 @@ func Battery(ctx context.Context, mac string) (pct, replies int, err error) {
 
 // List returns only a complete, count-checked recording inventory.
 func List(ctx context.Context, mac string) ([]DateFiles, error) {
-	key, err := LoadSessionKey()
-	if err != nil {
-		return nil, err
-	}
-	s, err := bluez.Open(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return nil, err
 	}
 	defer s.Close()
-	if err := authenticate(ctx, s, key); err != nil {
-		return nil, err
-	}
 	return listDevice(ctx, s)
 }
 
@@ -280,7 +291,7 @@ func exchangeFiles(ctx context.Context, s *bluez.Session, date string) ([]Record
 		if attempt > 1 {
 			time.Sleep(exchangePause) // let a late answer to the previous attempt drain
 		}
-		p := newFileListParser()
+		p := newFileListParser(date)
 		if err := s.Write(AppPrefix + "LIST&" + date); err != nil {
 			return nil, fmt.Errorf("write LIST: %w", err)
 		}

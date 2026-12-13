@@ -38,7 +38,7 @@ func ConfiguredAddress() (string, error) {
 
 // Inspect reads recorder status and a complete listing in one BLE session.
 func Inspect(ctx context.Context, mac string) (DeviceSnapshot, error) {
-	s, err := recOpen(ctx, mac)
+	s, err := openAuthenticated(ctx, mac)
 	if err != nil {
 		return DeviceSnapshot{}, err
 	}

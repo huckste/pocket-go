@@ -153,6 +153,11 @@ func TestFileListParserCompleteness(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "a row from another date cannot satisfy the count",
+			frames:  []string{F + "2026-12-11&20261211084335&18", LIST + "001"},
+			wantErr: true,
+		},
+		{
 			name:   "non-numeric duration becomes 0 (mirrors Python)",
 			frames: []string{F + "2026-12-12&20261212084335&abc", LIST + "001"},
 			want:   []Recording{{Date: "2026-12-12", Timestamp: "20261212084335", DurationS: 0}},
@@ -165,7 +170,7 @@ func TestFileListParserCompleteness(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p := newFileListParser()
+			p := newFileListParser("2026-12-12")
 			for _, f := range tt.frames {
 				p.keep(f)
 			}
@@ -193,7 +198,7 @@ func TestFileListParserCompleteness(t *testing.T) {
 
 func TestKeepIgnoresForeignFrames(t *testing.T) {
 	// Unsolicited/other-command frames must not feed the listing state.
-	p := newFileListParser()
+	p := newFileListParser("2026-12-12")
 	for _, f := range []string{RspPrefix + "STA&20261212", RspPrefix + "BAT&71", RspPrefix + "DIRS&2026-12-12"} {
 		if p.keep(f) {
 			t.Errorf("keep(%q) = true, want false", f)
